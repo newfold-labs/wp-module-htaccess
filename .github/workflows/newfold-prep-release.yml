@@ -12,6 +12,14 @@ on:
           - 'major'
         default: 'patch'
         required: true
+      module-branch:
+        description: 'Branch to check out, bump, and open the release PR against.'
+        type: choice
+        options:
+          - 'main'
+        default: 'main'
+        required: true
+
 # Disable permissions for all available scopes by default.
 # Any needed permissions should be configured at the job level.
 permissions: {}
@@ -21,14 +29,13 @@ jobs:
   # This job runs the newfold module-prep-release workflow for this module.
   prep-release:
     name: Prepare Release
-    timeout-minutes: 30
-    permissions:
-      contents: write      # Required for reusable workflow to push the release branch and commits.
-      pull-requests: write # Required for reusable workflow to open/update the release pull request.
     uses: newfold-labs/workflows/.github/workflows/reusable-module-prep-release.yml@main
+    permissions:
+      contents: write      # Required for the reusable workflow to push the release branch and commits.
+      pull-requests: write # Required for the reusable workflow to open/update the release pull request.
     with:
       module-repo: ${{ github.repository }}
-      module-branch: 'main'
+      module-branch: ${{ inputs.module-branch }}
       level: ${{ inputs.level }}
       json-file: 'package.json'
       php-file: 'bootstrap.php'
