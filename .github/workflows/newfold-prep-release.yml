@@ -12,13 +12,6 @@ on:
           - 'major'
         default: 'patch'
         required: true
-      module-branch:
-        description: 'Branch to check out, bump, and open the release PR against.'
-        type: choice
-        options:
-          - 'main'
-        default: 'main'
-        required: true
 
 # Disable permissions for all available scopes by default.
 # Any needed permissions should be configured at the job level.
@@ -35,7 +28,7 @@ jobs:
       pull-requests: write # Required for the reusable workflow to open/update the release pull request.
     with:
       module-repo: ${{ github.repository }}
-      module-branch: ${{ inputs.module-branch }}
+      module-branch: 'main'
       level: ${{ inputs.level }}
       json-file: 'package.json'
       php-file: 'bootstrap.php'

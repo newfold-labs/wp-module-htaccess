@@ -6,7 +6,7 @@
 
     <rule ref="WordPress.WP.I18n">
         <properties>
-            <property name="text_domain" type="array" value="wp-module-hosting" />
+            <property name="text_domain" type="array" value="wp-module-htaccess" />
         </properties>
     </rule>
 </ruleset>
