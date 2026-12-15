@@ -25,6 +25,22 @@ class Updater {
 	protected $marker;
 
 	/**
+	 * Seconds to keep retrying a file lock before giving up.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @var float
+	 */
+	protected $lock_timeout = 3.0;
+
+	/**
+	 * Validator reused for whole-file checks.
+	 *
+	 * @var Validator|null
+	 */
+	private $text_validator = null;
+
+	/**
 	 * Updater constructor.
 	 *
 	 * @since 1.0.0
@@ -70,6 +86,21 @@ class Updater {
 			return false;
 		}
 
+		// Fragment state is resolved before any lock is taken, so plugin code
+		// (fragments, filters) runs while no lock is held.
+		$context   = Context::from_wp( array() );
+		$fragments = Api::registry()->enabled_fragments( $context );
+
+		// Cheap pre-check without the exclusive lock: most calls (e.g. the
+		// admin_init reconcile) change nothing and should not lock the file.
+		$preview = $this->read_file( $path );
+		if ( '' !== $preview && $this->is_safe_base( $path, $preview ) ) {
+			$planned = $this->plan_managed_block( $preview, $body, $host, $version, $legacy_labels, $context, $fragments );
+			if ( null === $planned ) {
+				return true;
+			}
+		}
+
 		// Hold an exclusive lock from the read until the write is done, so a
 		// writer that also locks the file (WordPress core insert_with_markers(),
 		// plugins using file_put_contents( ..., LOCK_EX )) can neither be read
@@ -80,16 +111,34 @@ class Updater {
 			return false;
 		}
 
-		$result = $this->apply_managed_block_locked( $fp, $path, $body, $host, $version, $legacy_labels );
-		$this->release_lock( $fp );
+		$current_raw = $this->read_handle( $fp );
 
-		if ( 'written' !== $result ) {
-			return (bool) $result;
+		// Never build on a broken read or a broken file: writing it back would
+		// make a truncation permanent (and copy it into the backup).
+		if ( false === $current_raw || ! $this->is_safe_base( $path, $current_raw ) ) {
+			$this->release_lock( $fp );
+			return false;
 		}
 
-		// Post-write health check (after releasing the lock: it makes a loopback request).
+		$final = $this->plan_managed_block( $current_raw, $body, $host, $version, $legacy_labels, $context, $fragments );
+		if ( null === $final ) {
+			$this->release_lock( $fp );
+			return true;
+		}
+
+		$written = $this->refresh_single_backup( $path, $current_raw, true )
+			&& $this->write_handle( $fp, $final, $current_raw );
+		$this->release_lock( $fp );
+
+		if ( ! $written ) {
+			return false;
+		}
+
+		// Post-write health check (after releasing the lock: it makes a loopback
+		// request). Roll back only if the file still holds what we wrote, so a
+		// change another writer made in the meantime is never undone.
 		if ( $this->scan_for_issues() ) {
-			$this->restore_backup( $path );
+			$this->restore_backup( $path, $final );
 			return false;
 		}
 
@@ -97,19 +146,22 @@ class Updater {
 	}
 
 	/**
-	 * Build and write the managed block while the caller holds the lock.
+	 * Work out the new file contents for the managed block.
+	 *
+	 * Pure: reads nothing from disk and writes nothing.
 	 *
 	 * @since 1.1.1
 	 *
-	 * @param resource $fp            Handle opened and exclusively locked by open_locked().
-	 * @param string   $path          Htaccess file path.
-	 * @param string   $body          Block body.
-	 * @param string   $host          Host label for header.
-	 * @param string   $version       Module version string for header.
-	 * @param array    $legacy_labels Legacy labels to remove.
-	 * @return string|bool 'written' after a write, true for a no-op, false on failure.
+	 * @param string     $current_raw   Current file contents.
+	 * @param string     $body          Block body.
+	 * @param string     $host          Host label for header.
+	 * @param string     $version       Module version string for header.
+	 * @param array      $legacy_labels Legacy labels to remove.
+	 * @param mixed      $context       Context snapshot.
+	 * @param Fragment[] $fragments     Enabled fragments.
+	 * @return string|null New contents, or null when nothing needs to change.
 	 */
-	protected function apply_managed_block_locked( $fp, $path, $body, $host, $version, $legacy_labels = array() ) {
+	protected function plan_managed_block( $current_raw, $body, $host, $version, $legacy_labels, $context, $fragments ) {
 		// Normalize incoming body and compute checksum.
 		$body_norm   = Text::normalize_lf( (string) $body, true );
 		$body_hash   = hash( 'sha256', $body_norm );
@@ -118,16 +170,7 @@ class Updater {
 		// Build the lines we intend to write inside our markers.
 		$lines = $this->build_block_lines( $body_norm, $host, $version, $body_hash, $applied_iso );
 
-		// Read full current file once, under the lock.
-		$current_raw = $this->read_handle( $fp );
-
-		// Never build on a broken read or a broken file: writing it back would
-		// make a truncation permanent (and copy it into the backup).
-		if ( false === $current_raw || ! $this->is_safe_base( $path, $current_raw ) ) {
-			return false;
-		}
-
-		$current_full = Text::normalize_lf( $current_raw, false );
+		$current_full = Text::normalize_lf( (string) $current_raw, false );
 
 		// Derive current block lines from the in-memory text (avoid extra disk IO).
 		$pair  = $this->get_marker_regex_pair();
@@ -156,12 +199,7 @@ class Updater {
 		if ( '' === $body_norm ) {
 			// If no block and no legacy to remove, nothing to do.
 			if ( empty( $current_lines ) && ! $has_legacy ) {
-				return true;
-			}
-
-			// Refresh backup before modifying.
-			if ( ! $this->refresh_single_backup( $path, $current_raw ) ) {
-				return false;
+				return null;
 			}
 
 			// Start from current file, remove legacy, then remove managed block (all in-memory).
@@ -178,19 +216,12 @@ class Updater {
 			}
 
 			// Run patch cleanup/reapply with current enabled fragments
-			$context   = Context::from_wp( array() );
-			$fragments = Api::registry()->enabled_fragments( $context );
-			$txt       = $this->apply_fragment_patches( $txt, $fragments, $context );
+			$txt = $this->apply_fragment_patches( $txt, $fragments, $context );
 
 			$txt = Text::collapse_excess_blanks( $txt );
 			$txt = Text::ensure_single_trailing_newline( $txt );
 
-			// Single write, still under the lock.
-			if ( ! $this->write_handle( $fp, $txt, $current_raw ) ) {
-				return false;
-			}
-
-			return 'written';
+			return $txt;
 		}
 		// EMPTY BODY
 
@@ -206,9 +237,6 @@ class Updater {
 		$final = $this->inject_or_replace_managed_block( $after_mig['text'], $lines );
 
 		// Apply fragment patches now (operate on the full file text).
-		$context   = Context::from_wp( array() );
-		$fragments = Api::registry()->enabled_fragments( $context );
-
 		$final = $this->apply_fragment_patches( $final, $fragments, $context );
 
 		// Normalize once for a clean compare
@@ -232,26 +260,17 @@ class Updater {
 
 		// If nothing really changed (ignoring timestamp), no-op.
 		if ( $final_for_compare === $current_norm ) {
-			return true;
+			return null;
 		}
 
 		// No-op if the patched result equals what's currently on disk.
 		if ( $final === $current_full ) {
-			return true;
+			return null;
 		}
 
-		// Refresh backup before modifying.
-		if ( ! $this->refresh_single_backup( $path, $current_raw ) ) {
-			return false;
-		}
-
-		// Single write, still under the lock.
-		if ( ! $this->write_handle( $fp, $final, $current_raw ) ) {
-			return false;
-		}
-
-		return 'written';
+		return $final;
 	}
+
 
 	/**
 	 * Apply regex patches provided by fragments (optional patches()).
@@ -489,11 +508,12 @@ class Updater {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param string      $path    Htaccess file path.
-	 * @param string|null $current Contents already read under the lock. Read from disk when null.
+	 * @param string      $path      Htaccess file path.
+	 * @param string|null $current   Contents already read under the lock. Read from disk when null.
+	 * @param bool        $validated Whether $current already passed is_safe_base().
 	 * @return bool True if the backup is up to date (or was kept), false on failure.
 	 */
-	protected function refresh_single_backup( $path, $current = null ) {
+	protected function refresh_single_backup( $path, $current = null, $validated = false ) {
 		$backup = $this->get_backup_path( $path );
 
 		if ( null === $current ) {
@@ -508,7 +528,7 @@ class Updater {
 
 		// Only replace the backup with content that is known-good, so a bad
 		// read can never overwrite the last good copy.
-		if ( ! $this->is_safe_base( $path, $current ) ) {
+		if ( ! $validated && ! $this->is_safe_base( $path, $current ) ) {
 			return false;
 		}
 
@@ -521,11 +541,13 @@ class Updater {
 	 * Restore the backup over the current .htaccess.
 	 *
 	 * @since 1.0.0
+	 * @since 1.1.1 Validates the backup; with $expected, restores only if the file still holds it.
 	 *
-	 * @param string $path Htaccess file path.
+	 * @param string      $path     Htaccess file path.
+	 * @param string|null $expected Restore only if the file currently holds exactly this (what we wrote).
 	 * @return bool True on success, false otherwise.
 	 */
-	protected function restore_backup( $path ) {
+	protected function restore_backup( $path, $expected = null ) {
 		$backup = $this->get_backup_path( $path );
 		if ( ! is_readable( $backup ) ) {
 			return false;
@@ -533,11 +555,30 @@ class Updater {
 		$buf = $this->read_file( $backup );
 
 		// Never restore an empty or invalid backup over the live file.
-		if ( '' === trim( $buf ) || ! $this->is_valid_text( $buf ) ) {
+		if ( ! $this->is_restorable_backup( $buf ) ) {
 			return false;
 		}
 
-		return $this->write_locked( $path, $buf );
+		$guard = null;
+		if ( null !== $expected ) {
+			$guard = static function ( $current ) use ( $expected ) {
+				return $current === $expected;
+			};
+		}
+
+		return $this->write_locked( $path, $buf, $guard );
+	}
+
+	/**
+	 * Whether backup contents are fit to restore: not empty and valid.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $text Backup contents.
+	 * @return bool
+	 */
+	public function is_restorable_backup( $text ) {
+		return '' !== trim( (string) $text ) && $this->is_valid_text( $text );
 	}
 
 	/**
@@ -561,14 +602,18 @@ class Updater {
 		if ( false === $fp ) {
 			return '';
 		}
-		// Without the lock the read could be partial, so treat it as failed.
-		if ( ! flock( $fp, LOCK_SH ) ) {
+		// If the lock times out, the read could be partial, so treat it as failed.
+		// Where locking isn't supported at all, read anyway: callers validate the text.
+		$locked = $this->acquire_lock( $fp, LOCK_SH );
+		if ( false === $locked ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			return '';
 		}
 		$buf = stream_get_contents( $fp );
-		flock( $fp, LOCK_UN );
+		if ( $locked ) {
+			flock( $fp, LOCK_UN );
+		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 		fclose( $fp );
 		return is_string( $buf ) ? $buf : '';
@@ -596,12 +641,44 @@ class Updater {
 		if ( false === $fp ) {
 			return false;
 		}
-		if ( ! flock( $fp, LOCK_EX ) ) {
+		// Timed out: give up without writing rather than block the request.
+		// Locking not supported by the filesystem: carry on; the content checks
+		// (is_safe_base(), backup validation) still apply.
+		if ( false === $this->acquire_lock( $fp, LOCK_EX ) ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			return false;
 		}
 		return $fp;
+	}
+
+	/**
+	 * Take a lock without blocking forever.
+	 *
+	 * Retries a non-blocking flock() until $lock_timeout seconds have passed, so a
+	 * stuck lock holder (or a callback that touches .htaccess while we hold the
+	 * lock) costs a bounded wait instead of hanging the request.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param resource $fp        Open handle.
+	 * @param int      $operation LOCK_SH or LOCK_EX.
+	 * @return bool|null True when locked, false on timeout, null when the filesystem does not support locking.
+	 */
+	protected function acquire_lock( $fp, $operation ) {
+		$deadline = microtime( true ) + (float) $this->lock_timeout;
+		do {
+			$would_block = 0;
+			if ( flock( $fp, $operation | LOCK_NB, $would_block ) ) {
+				return true;
+			}
+			if ( ! $would_block ) {
+				return null;
+			}
+			usleep( 50000 );
+		} while ( microtime( true ) < $deadline );
+
+		return false;
 	}
 
 	/**
@@ -659,7 +736,7 @@ class Updater {
 	}
 
 	/**
-	 * Truncate a locked handle and write data to it.
+	 * Replace the contents of a locked handle with data.
 	 *
 	 * @since 1.1.1
 	 *
@@ -668,33 +745,45 @@ class Updater {
 	 * @return bool
 	 */
 	protected function put_handle( $fp, $data ) {
-		if ( ! rewind( $fp ) || ! ftruncate( $fp, 0 ) ) {
+		// Overwrite from the start, then cut to length: a reader that doesn't
+		// lock (e.g. Apache) never sees an empty file.
+		if ( ! rewind( $fp ) ) {
 			return false;
 		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
 		$bytes = fwrite( $fp, $data );
+		if ( strlen( $data ) !== $bytes ) {
+			return false;
+		}
 		fflush( $fp );
-		return strlen( $data ) === $bytes;
+		return ftruncate( $fp, strlen( $data ) ) && fflush( $fp );
 	}
 
 	/**
 	 * Replace a file's contents in place under an exclusive lock.
 	 *
 	 * Used for restores, so they serialize with other writers and keep permissions.
+	 * The optional guard sees the contents read under the lock and decides whether
+	 * to go ahead, so a decision made from an earlier (unlocked) read is re-checked.
 	 *
 	 * @since 1.1.1
 	 *
-	 * @param string $path File path.
-	 * @param string $data New contents.
-	 * @return bool
+	 * @param string        $path  File path.
+	 * @param string        $data  New contents.
+	 * @param callable|null $guard Optional fn( string $current ): bool. Return false to skip the write.
+	 * @return bool True when written.
 	 */
-	public function write_locked( $path, $data ) {
+	public function write_locked( $path, $data, $guard = null ) {
 		$fp = $this->open_locked( $path );
 		if ( false === $fp ) {
 			return false;
 		}
-		$previous = $this->read_handle( $fp );
-		$ok       = $this->write_handle( $fp, $data, false === $previous ? null : $previous );
+		$current = $this->read_handle( $fp );
+		if ( false === $current || ( null !== $guard && ! call_user_func( $guard, $current ) ) ) {
+			$this->release_lock( $fp );
+			return false;
+		}
+		$ok = $this->write_handle( $fp, $data, $current );
 		$this->release_lock( $fp );
 		return $ok;
 	}
@@ -731,8 +820,10 @@ class Updater {
 	 * @return bool
 	 */
 	protected function is_valid_text( $text ) {
-		$validator = new Validator();
-		return $validator->is_valid( Text::normalize_lf( (string) $text, true ), array() );
+		if ( null === $this->text_validator ) {
+			$this->text_validator = new Validator();
+		}
+		return $this->text_validator->is_valid( Text::normalize_lf( (string) $text, true ), array() );
 	}
 
 	/**
@@ -990,8 +1081,8 @@ class Updater {
 	protected function get_marker_regex_pair( $marker = null ) {
 		$label = preg_quote( ( null !== $marker ? (string) $marker : $this->marker ), '/' );
 		return array(
-			'/^\s*#\s*BEGIN\s+' . $label . '\s*$/m',
-			'/^\s*#\s*END\s+' . $label . '\s*$/m',
+			'/^[ \t]*#\s*BEGIN\s+' . $label . '[ \t]*$/m',
+			'/^[ \t]*#\s*END\s+' . $label . '[ \t]*$/m',
 		);
 	}
 

@@ -344,8 +344,11 @@ class Scanner {
 		$pre                = (array) $this->diagnose( $context );
 		$result['precheck'] = $pre;
 
-		$needs_restore = ( empty( $pre['file_valid'] ) ) ||
-		( isset( $pre['http_status'] ) && $pre['http_status'] >= 500 && $pre['http_status'] < 600 );
+		// Restore only a file that fails validation AND is not serving fine:
+		// a validator false positive on a working site must not roll the file
+		// back to an old backup, and a 5xx with a valid file is not a file problem.
+		$bad_http      = isset( $pre['http_status'] ) && $pre['http_status'] >= 500 && $pre['http_status'] < 600;
+		$needs_restore = empty( $pre['file_valid'] ) && ( $bad_http || empty( $pre['reachable'] ) );
 
 		$path = $this->get_htaccess_path();
 		if ( '' === $path ) {
@@ -392,16 +395,31 @@ class Scanner {
 
 		// Only restore a backup that is non-empty and passes validation, and
 		// restore exactly the contents that were validated (not a second read).
-		$backup_raw  = (string) $this->read_file( $src );
-		$backup_text = Text::normalize_lf( $backup_raw, true );
-		if ( '' === trim( $backup_text ) || ! $this->validator->is_valid( $backup_text, array() ) ) {
+		$backup_raw = (string) $this->read_file( $src );
+		if ( ! $this->updater->is_restorable_backup( $backup_raw ) ) {
 			$result['full_file_issues'][] = 'Backup is empty or invalid; not restoring.';
 			return $result;
 		}
 
-		// Write in place under an exclusive lock, like the Updater.
-		if ( ! $this->updater->write_locked( $path, $backup_raw ) ) {
-			$result['full_file_issues'][] = 'Backup restore failed.';
+		// Write in place under an exclusive lock, like the Updater, and only if
+		// the file still fails validation when re-read under that lock: the
+		// diagnose() read above is unlocked and may have caught another writer
+		// mid-write, whose finished file must not be replaced by an old backup.
+		$validator   = $this->validator;
+		$still_valid = false;
+		$guard       = static function ( $current ) use ( $validator, &$still_valid ) {
+			$text = Text::normalize_lf( (string) $current, true );
+			if ( '' !== $text && $validator->is_valid( $text, array() ) ) {
+				$still_valid = true;
+				return false;
+			}
+			return true;
+		};
+
+		if ( ! $this->updater->write_locked( $path, $backup_raw, $guard ) ) {
+			$result['full_file_issues'][] = $still_valid
+				? 'File is valid when re-read under lock; not restoring.'
+				: 'Backup restore failed.';
 			return $result;
 		}
 
@@ -705,40 +723,6 @@ class Scanner {
 		}
 
 		return (int) wp_remote_retrieve_response_code( $response );
-	}
-
-	/**
-	 * Copy a file over another (overwrite).
-	 *
-	 * @since 1.0.0
-	 *
-	 * @param string $src Source path.
-	 * @param string $dst Destination path.
-	 * @return bool
-	 */
-	protected function copy_overwrite( $src, $dst ) {
-		// Prefer WP_Filesystem if available.
-		if ( function_exists( 'WP_Filesystem' ) ) {
-			global $wp_filesystem;
-
-			if ( ! $wp_filesystem ) {
-				require_once ABSPATH . 'wp-admin/includes/file.php';
-				WP_Filesystem();
-			}
-
-			if ( $wp_filesystem && is_object( $wp_filesystem ) ) {
-				$ok = $wp_filesystem->copy( $src, $dst, true, FS_CHMOD_FILE );
-				return (bool) $ok;
-			}
-		}
-
-		// Fallback to native copy + chmod.
-		$ok = copy( $src, $dst );
-		if ( $ok && function_exists( 'chmod' ) ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod
-			chmod( $dst, 0644 );
-		}
-		return (bool) $ok;
 	}
 
 	/**

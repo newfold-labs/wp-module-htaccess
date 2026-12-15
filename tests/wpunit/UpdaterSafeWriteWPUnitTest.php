@@ -59,7 +59,8 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	 * @return void
 	 */
 	public function tearDown(): void {
-		foreach ( (array) glob( $this->dir . DIRECTORY_SEPARATOR . '{,.}*', GLOB_BRACE ) as $file ) {
+		foreach ( (array) scandir( $this->dir ) as $name ) {
+			$file = $this->dir . DIRECTORY_SEPARATOR . $name;
 			if ( is_file( $file ) ) {
 				chmod( $file, 0644 );
 				wp_delete_file( $file );
@@ -94,6 +95,17 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	}
 
 	/**
+	 * Skip permission tests when running as root (is_writable() is always true there).
+	 *
+	 * @return void
+	 */
+	private function skip_if_root() {
+		if ( function_exists( 'posix_geteuid' ) && 0 === posix_geteuid() ) {
+			$this->markTestSkipped( 'File permissions are not enforced for root.' );
+		}
+	}
+
+	/**
 	 * Path of the rolling backup.
 	 *
 	 * @return string
@@ -105,13 +117,14 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	/**
 	 * Updater bound to the test file, with an optional post-write result and read override.
 	 *
-	 * @param bool          $post_write_issue What scan_for_issues() reports.
+	 * @param bool|callable $post_write_issue What scan_for_issues() reports, or a callable returning it.
 	 * @param callable|null $on_read          Optional filter for the locked read: fn( $fp, $raw ) => string|false.
+	 * @param float         $lock_timeout     Seconds to wait for a lock.
 	 * @return Updater
 	 */
-	private function updater( $post_write_issue = false, $on_read = null ) {
+	private function updater( $post_write_issue = false, $on_read = null, $lock_timeout = 3.0 ) {
 		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
-		return new class( $this->path, $post_write_issue, $on_read ) extends Updater {
+		return new class( $this->path, $post_write_issue, $on_read, $lock_timeout ) extends Updater {
 			/**
 			 * Test file.
 			 *
@@ -120,9 +133,9 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			private $test_path;
 
 			/**
-			 * Post-write result.
+			 * Post-write result or callable.
 			 *
-			 * @var bool
+			 * @var bool|callable
 			 */
 			private $issue;
 
@@ -132,17 +145,18 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			 * @var callable|null
 			 */
 			private $on_read;
-			public function __construct( $test_path, $issue, $on_read ) {
+			public function __construct( $test_path, $issue, $on_read, $lock_timeout ) {
 				parent::__construct();
-				$this->test_path = $test_path;
-				$this->issue     = $issue;
-				$this->on_read   = $on_read;
+				$this->test_path    = $test_path;
+				$this->issue        = $issue;
+				$this->on_read      = $on_read;
+				$this->lock_timeout = $lock_timeout;
 			}
 			protected function get_htaccess_path() {
 				return $this->test_path;
 			}
 			protected function scan_for_issues() {
-				return $this->issue;
+				return is_callable( $this->issue ) ? (bool) call_user_func( $this->issue ) : (bool) $this->issue;
 			}
 			protected function read_handle( $fp ) {
 				$raw = parent::read_handle( $fp );
@@ -248,6 +262,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	 * @return void
 	 */
 	public function test_apply_leaves_a_read_only_file_alone() {
+		$this->skip_if_root();
 		chmod( $this->path, 0444 );
 
 		$this->assertFalse( $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
@@ -316,32 +331,183 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	 * @return void
 	 */
 	public function test_a_failed_health_check_rolls_back() {
+		chmod( $this->path, 0640 );
+
 		$this->assertFalse( $this->updater( true )->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		clearstatcache();
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
+		$this->assertSame( 0640, fileperms( $this->path ) & 0777 );
+	}
+
+	/**
+	 * Rollback does not undo a change another writer made after our write.
+	 *
+	 * @return void
+	 */
+	public function test_rollback_keeps_a_later_change_by_another_writer() {
+		$other = "# BEGIN Other\nHeader set Y \"2\"\n# END Other\n";
+		$path  = $this->path;
+		$issue = function () use ( $path, $other ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- simulating another plugin.
+			file_put_contents( $path, $other, LOCK_EX );
+			return true;
+		};
+
+		$this->assertFalse( $this->updater( $issue )->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( $other, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A locked writer in another process waits for us and its change is kept.
+	 *
+	 * @return void
+	 */
+	public function test_a_locked_writer_in_another_process_waits_and_is_kept() {
+		if ( ! function_exists( 'proc_open' ) ) {
+			$this->markTestSkipped( 'proc_open() is not available.' );
+		}
+
+		$theirs     = "# BEGIN Theirs\nHeader set Z \"3\"\n# END Theirs\n";
+		$path       = $this->path;
+		$process    = null;
+		$seen_while = null;
+		$on_read    = function ( $fp, $raw ) use ( &$process, &$seen_while, $path, $theirs ) {
+			$cmd     = escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( 'file_put_contents( $argv[1], $argv[2], LOCK_EX );' )
+				. ' ' . escapeshellarg( $path ) . ' ' . escapeshellarg( $theirs );
+			$process = proc_open( $cmd, array(), $pipes );
+			usleep( 300000 );
+			clearstatcache();
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- reading a local fixture.
+			$seen_while = (string) file_get_contents( $path );
+			return $raw;
+		};
+
+		$this->assertTrue( $this->updater( false, $on_read )->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		proc_close( $process );
+
+		// While we held the lock the other process could not write ...
+		$this->assertSame( self::GOOD, $seen_while );
+		// ... and once we released it, its write landed on the live file.
+		$this->assertSame( $theirs, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A lock held elsewhere makes the update give up after the timeout, not hang.
+	 *
+	 * @return void
+	 */
+	public function test_a_held_lock_times_out_without_writing() {
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		$holder = fopen( $this->path, 'r+' );
+		$this->assertTrue( flock( $holder, LOCK_EX ) );
+
+		$started = microtime( true );
+		$result  = $this->updater( false, null, 0.3 )->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+		$elapsed = microtime( true ) - $started;
+
+		flock( $holder, LOCK_UN );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $holder );
+
+		$this->assertFalse( $result );
+		$this->assertLessThan( 3.0, $elapsed );
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 	}
 
 	/**
-	 * Scanner bound to the test file.
+	 * Nothing is written when the file cannot be opened and locked.
 	 *
-	 * @return Scanner
+	 * @return void
 	 */
-	private function scanner() {
+	public function test_no_write_when_the_file_cannot_be_locked() {
 		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
-		return new class( $this->updater(), new Validator(), $this->path ) extends Scanner {
+		$updater = new class( $this->path ) extends Updater {
 			/**
 			 * Test file.
 			 *
 			 * @var string
 			 */
 			private $test_path;
-			public function __construct( Updater $updater, Validator $validator, $test_path ) {
-				parent::__construct( $updater, $validator );
+			public function __construct( $test_path ) {
+				parent::__construct();
 				$this->test_path = $test_path;
 			}
 			protected function get_htaccess_path() {
 				return $this->test_path;
 			}
+			protected function open_locked( $path ) {
+				return false;
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A call that changes nothing does not rewrite the file.
+	 *
+	 * @return void
+	 */
+	public function test_a_no_op_does_not_rewrite_the_file() {
+		$updater = $this->updater();
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$after_first = $this->get( $this->path );
+		wp_delete_file( $this->backup_path() );
+
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( $after_first, $this->get( $this->path ) );
+		$this->assertFileDoesNotExist( $this->backup_path() );
+	}
+
+	/**
+	 * Scanner bound to the test file.
+	 *
+	 * @param string|null $htaccess_read What an unlocked read returns, or null to read the file.
+	 * @param int         $http_status   Loopback status to report (0 = unreachable).
+	 * @return Scanner
+	 */
+	private function scanner( $htaccess_read = null, $http_status = 0 ) {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		return new class( $this->updater(), new Validator(), $this->path, $htaccess_read, $http_status ) extends Scanner {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+
+			/**
+			 * What an unlocked read of .htaccess returns, or null to read the file.
+			 *
+			 * @var string|null
+			 */
+			private $htaccess_read;
+
+			/**
+			 * Loopback status to report.
+			 *
+			 * @var int
+			 */
+			private $http_status;
+			public function __construct( Updater $updater, Validator $validator, $test_path, $htaccess_read, $http_status ) {
+				parent::__construct( $updater, $validator );
+				$this->test_path     = $test_path;
+				$this->htaccess_read = $htaccess_read;
+				$this->http_status   = $http_status;
+			}
+			protected function probe_http_status( $url ) {
+				return $this->http_status;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
 			protected function read_file( $path ) {
+				if ( null !== $this->htaccess_read && $path === $this->test_path ) {
+					return $this->htaccess_read;
+				}
 				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- reading a local fixture.
 				return file_exists( $path ) ? (string) file_get_contents( $path ) : '';
 			}
@@ -353,11 +519,24 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	}
 
 	/**
-	 * Context stub without a URL, so diagnose() makes no loopback request.
+	 * Context stub. Without a home URL, diagnose() makes no loopback request.
 	 *
+	 * @param string $home Home URL to report, or '' for none.
 	 * @return object
 	 */
-	private function context() {
+	private function context( $home = '' ) {
+		if ( '' !== $home ) {
+			// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- two-method stub
+			return new class() {
+				public function host() {
+					return 'example.com';
+				}
+				public function home_url() {
+					return 'https://example.com';
+				}
+			};
+			// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+		}
 		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- single-method stub
 		return new class() {
 			public function host() {
@@ -405,6 +584,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	 * @return void
 	 */
 	public function test_daily_restore_leaves_a_read_only_file_alone() {
+		$this->skip_if_root();
 		$broken = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\n";
 		$this->put( $this->path, $broken );
 		$this->put( $this->backup_path(), self::GOOD );
@@ -414,5 +594,53 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 
 		$this->assertFalse( $result['restored'] );
 		$this->assertSame( $broken, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A partial unlocked read does not make the daily restore replace a file
+	 * that is valid once re-read under the lock.
+	 *
+	 * @return void
+	 */
+	public function test_daily_restore_rechecks_the_file_under_the_lock() {
+		$this->put( $this->backup_path(), "# BEGIN Old\nHeader set O \"0\"\n# END Old\n" );
+		$partial = substr( self::GOOD, 0, 60 );
+
+		$result = $this->scanner( $partial )->restore_latest_backup_verified( $this->context(), array(), '1.1.1' );
+
+		$this->assertFalse( $result['restored'] );
+		$this->assertContains( 'File is valid when re-read under lock; not restoring.', $result['full_file_issues'] );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A file the validator flags is not rolled back while the site serves fine.
+	 *
+	 * @return void
+	 */
+	public function test_daily_restore_skips_a_flagged_file_on_a_working_site() {
+		$flagged = self::GOOD . "# BEGIN custom redirects\nRedirect 301 /a /b\n";
+		$this->put( $this->path, $flagged );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		$result = $this->scanner( null, 200 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+
+		$this->assertFalse( $result['restored'] );
+		$this->assertSame( $flagged, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A broken file on a site returning 5xx is restored.
+	 *
+	 * @return void
+	 */
+	public function test_daily_restore_restores_a_broken_file_on_a_failing_site() {
+		$this->put( $this->path, "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\n" );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		$result = $this->scanner( null, 500 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+
+		$this->assertTrue( $result['restored'] );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 	}
 }
