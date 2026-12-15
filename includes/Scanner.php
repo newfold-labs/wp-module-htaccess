@@ -382,6 +382,21 @@ class Scanner {
 			return $result;
 		}
 
+		// Respect a read-only .htaccess set by the site owner.
+		clearstatcache( true, $path );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
+		if ( file_exists( $path ) && ! is_writable( $path ) ) {
+			$result['full_file_issues'][] = '.htaccess is read-only; not restoring.';
+			return $result;
+		}
+
+		// Only restore a backup that is non-empty and passes validation.
+		$backup_text = Text::normalize_lf( $this->read_file( $src ), true );
+		if ( '' === trim( $backup_text ) || ! $this->validator->is_valid( $backup_text, array() ) ) {
+			$result['full_file_issues'][] = 'Backup is empty or invalid; not restoring.';
+			return $result;
+		}
+
 		// Restore using Scanner's own helper.
 		if ( ! $this->copy_overwrite( $src, $path ) ) {
 			$result['full_file_issues'][] = 'Backup restore failed.';

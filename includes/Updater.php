@@ -78,8 +78,21 @@ class Updater {
 		// Build the lines we intend to write inside our markers.
 		$lines = $this->build_block_lines( $body_norm, $host, $version, $body_hash, $applied_iso );
 
+		// Respect a read-only .htaccess (e.g. chmod 444 set by the site owner).
+		if ( ! $this->is_path_writable( $path ) ) {
+			return false;
+		}
+
 		// Read full current file once (LF-normalized).
 		$current_full = $this->read_file( $path );
+
+		// Never build on a partial or broken read: a concurrent in-place writer
+		// can leave us with an empty or truncated buffer. Writing that back would
+		// make the truncation permanent (and copy it into the backup).
+		if ( ! $this->is_safe_base( $path, $current_full ) ) {
+			return false;
+		}
+
 		$current_full = Text::normalize_lf( $current_full, false );
 
 		// Derive current block lines from the in-memory text (avoid extra disk IO).
@@ -463,6 +476,12 @@ class Updater {
 		// Read current .htaccess (empty string if missing/unreadable is acceptable).
 		$current = $this->read_file( $path );
 
+		// Only replace the backup with content that is known-good, so a bad
+		// read can never overwrite the last good copy.
+		if ( ! $this->is_safe_base( $path, $current ) ) {
+			return false;
+		}
+
 		// Overwrite or create the single backup with the latest contents.
 		return $this->write_file_atomic( $backup, $current );
 	}
@@ -482,6 +501,12 @@ class Updater {
 			return false;
 		}
 		$buf = $this->read_file( $backup );
+
+		// Never restore an empty or invalid backup over the live file.
+		if ( '' === trim( $buf ) || ! $this->is_valid_text( $buf ) ) {
+			return false;
+		}
+
 		return $this->write_file_atomic( $path, $buf );
 	}
 
@@ -498,9 +523,80 @@ class Updater {
 		if ( '' === $path || ! is_readable( $path ) ) {
 			return '';
 		}
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
-		$buf = file_get_contents( $path );
+		// Read under a shared lock so we wait for writers that take an
+		// exclusive lock (WordPress core insert_with_markers(), plugins using
+		// file_put_contents( ..., LOCK_EX )) instead of seeing a half-written file.
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		$fp = fopen( $path, 'rb' );
+		if ( false === $fp ) {
+			return '';
+		}
+		$locked = flock( $fp, LOCK_SH );
+		$buf    = stream_get_contents( $fp );
+		if ( $locked ) {
+			flock( $fp, LOCK_UN );
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $fp );
 		return is_string( $buf ) ? $buf : '';
+	}
+
+	/**
+	 * Whether the destination may be written.
+	 *
+	 * A missing file counts as writable when its directory is; an existing file
+	 * must itself be writable, so a read-only (e.g. 0444) .htaccess is left alone
+	 * instead of being replaced via rename().
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $path File path.
+	 * @return bool
+	 */
+	protected function is_path_writable( $path ) {
+		$path = (string) $path;
+		clearstatcache( true, $path );
+		if ( file_exists( $path ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
+			return is_writable( $path );
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
+		return is_writable( dirname( $path ) );
+	}
+
+	/**
+	 * Run the whole-file validator on a text.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $text File contents.
+	 * @return bool
+	 */
+	protected function is_valid_text( $text ) {
+		$validator = new Validator();
+		return $validator->is_valid( Text::normalize_lf( (string) $text, true ), array() );
+	}
+
+	/**
+	 * Whether text read from $path is safe to build on (or to back up).
+	 *
+	 * Rejects reads that came back empty although the file on disk is not,
+	 * and contents that fail whole-file validation (e.g. a file cut mid-block).
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $path Path the text was read from.
+	 * @param string $text Contents read.
+	 * @return bool
+	 */
+	protected function is_safe_base( $path, $text ) {
+		$text = (string) $text;
+		if ( '' === trim( $text ) ) {
+			clearstatcache( true, (string) $path );
+			$size = file_exists( $path ) ? (int) filesize( $path ) : 0;
+			return 0 === $size;
+		}
+		return $this->is_valid_text( $text );
 	}
 
 	/**
@@ -515,6 +611,11 @@ class Updater {
 	protected function write_file_atomic( $path, $data ) {
 		$path = (string) $path;
 		$tmp  = $path . '.tmp-' . uniqid( 'nfd', true );
+
+		// Do not replace a file the owner made read-only.
+		if ( ! $this->is_path_writable( $path ) ) {
+			return false;
+		}
 
 		// Ensure wp_delete_file() exists for cleanup fallback.
 		if ( ! function_exists( 'wp_delete_file' ) ) {

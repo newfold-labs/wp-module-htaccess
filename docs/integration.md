@@ -2,7 +2,7 @@
 name: wp-module-htaccess
 title: Integration
 description: How the module registers and integrates.
-updated: 2026-11-27
+updated: 2026-12-15
 ---
 
 # Integration
@@ -21,3 +21,26 @@ add_filter( 'nfd_htaccess_known_block_formats', function ( $formats ) {
 	return $formats;
 } );
 ```
+
+## Safe writes
+
+The module only writes `.htaccess` when it is safe to:
+
+- It reads the file under a shared lock, so it waits for writers that hold an exclusive lock (WordPress core `insert_with_markers()`, plugins using `file_put_contents( ..., LOCK_EX )`).
+- It does not write if the read came back empty while the file on disk is not empty, or if the current file fails whole-file validation (for example a file cut off in the middle of a block).
+- It refreshes `.htaccess.nfd-backup` only from content that validates, and it never restores an empty or invalid backup (rollback after a failed write, and the daily scan).
+- It leaves a read-only `.htaccess` (for example `chmod 444`) alone.
+
+## Turning the module off
+
+To stop the module from touching `.htaccess` at all, leaving the file exactly as it is, use either:
+
+```php
+define( 'NFD_HTACCESS_MANAGER_DISABLED', true ); // wp-config.php
+```
+
+```php
+add_filter( 'newfold/htaccess/manager_enabled', '__return_false' );
+```
+
+Both skip booting the manager: no admin, shutdown or cron writes and no deactivation clean-up. Setting `wp-module-htaccess` to `false` in the `newfold_active_modules` option has the same effect.

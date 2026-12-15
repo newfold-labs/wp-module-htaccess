@@ -26,6 +26,14 @@ if ( function_exists( 'add_action' ) ) {
 							define( 'NFD_MODULE_HTACCESS_VERSION', '1.1.0' );
 						}
 
+						// Supported off switch: leaves .htaccess exactly as it is.
+						if ( defined( 'NFD_HTACCESS_MANAGER_DISABLED' ) && NFD_HTACCESS_MANAGER_DISABLED ) {
+							return;
+						}
+						if ( ! apply_filters( 'newfold/htaccess/manager_enabled', true ) ) {
+							return;
+						}
+
 						$manager = new Manager( $container );
 						$manager->boot();
 					},
