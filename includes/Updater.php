@@ -70,6 +70,46 @@ class Updater {
 			return false;
 		}
 
+		// Hold an exclusive lock from the read until the write is done, so a
+		// writer that also locks the file (WordPress core insert_with_markers(),
+		// plugins using file_put_contents( ..., LOCK_EX )) can neither be read
+		// half-written nor have its change overwritten by our older copy.
+		// Opening fails for a read-only (e.g. 0444) .htaccess, which is left alone.
+		$fp = $this->open_locked( $path );
+		if ( false === $fp ) {
+			return false;
+		}
+
+		$result = $this->apply_managed_block_locked( $fp, $path, $body, $host, $version, $legacy_labels );
+		$this->release_lock( $fp );
+
+		if ( 'written' !== $result ) {
+			return (bool) $result;
+		}
+
+		// Post-write health check (after releasing the lock: it makes a loopback request).
+		if ( $this->scan_for_issues() ) {
+			$this->restore_backup( $path );
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Build and write the managed block while the caller holds the lock.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param resource $fp            Handle opened and exclusively locked by open_locked().
+	 * @param string   $path          Htaccess file path.
+	 * @param string   $body          Block body.
+	 * @param string   $host          Host label for header.
+	 * @param string   $version       Module version string for header.
+	 * @param array    $legacy_labels Legacy labels to remove.
+	 * @return string|bool 'written' after a write, true for a no-op, false on failure.
+	 */
+	protected function apply_managed_block_locked( $fp, $path, $body, $host, $version, $legacy_labels = array() ) {
 		// Normalize incoming body and compute checksum.
 		$body_norm   = Text::normalize_lf( (string) $body, true );
 		$body_hash   = hash( 'sha256', $body_norm );
@@ -78,22 +118,16 @@ class Updater {
 		// Build the lines we intend to write inside our markers.
 		$lines = $this->build_block_lines( $body_norm, $host, $version, $body_hash, $applied_iso );
 
-		// Respect a read-only .htaccess (e.g. chmod 444 set by the site owner).
-		if ( ! $this->is_path_writable( $path ) ) {
+		// Read full current file once, under the lock.
+		$current_raw = $this->read_handle( $fp );
+
+		// Never build on a broken read or a broken file: writing it back would
+		// make a truncation permanent (and copy it into the backup).
+		if ( false === $current_raw || ! $this->is_safe_base( $path, $current_raw ) ) {
 			return false;
 		}
 
-		// Read full current file once (LF-normalized).
-		$current_full = $this->read_file( $path );
-
-		// Never build on a partial or broken read: a concurrent in-place writer
-		// can leave us with an empty or truncated buffer. Writing that back would
-		// make the truncation permanent (and copy it into the backup).
-		if ( ! $this->is_safe_base( $path, $current_full ) ) {
-			return false;
-		}
-
-		$current_full = Text::normalize_lf( $current_full, false );
+		$current_full = Text::normalize_lf( $current_raw, false );
 
 		// Derive current block lines from the in-memory text (avoid extra disk IO).
 		$pair  = $this->get_marker_regex_pair();
@@ -126,7 +160,7 @@ class Updater {
 			}
 
 			// Refresh backup before modifying.
-			if ( ! $this->refresh_single_backup( $path ) ) {
+			if ( ! $this->refresh_single_backup( $path, $current_raw ) ) {
 				return false;
 			}
 
@@ -151,18 +185,12 @@ class Updater {
 			$txt = Text::collapse_excess_blanks( $txt );
 			$txt = Text::ensure_single_trailing_newline( $txt );
 
-			// Single atomic write.
-			if ( ! $this->write_file_atomic( $path, $txt ) ) {
+			// Single write, still under the lock.
+			if ( ! $this->write_handle( $fp, $txt, $current_raw ) ) {
 				return false;
 			}
 
-			// Post-change health check.
-			if ( $this->scan_for_issues() ) {
-				$this->restore_backup( $path );
-				return false;
-			}
-
-			return true;
+			return 'written';
 		}
 		// EMPTY BODY
 
@@ -213,22 +241,16 @@ class Updater {
 		}
 
 		// Refresh backup before modifying.
-		if ( ! $this->refresh_single_backup( $path ) ) {
+		if ( ! $this->refresh_single_backup( $path, $current_raw ) ) {
 			return false;
 		}
 
-		// Single atomic write to disk.
-		if ( ! $this->write_file_atomic( $path, $final ) ) {
+		// Single write, still under the lock.
+		if ( ! $this->write_handle( $fp, $final, $current_raw ) ) {
 			return false;
 		}
 
-		// Post-write health check.
-		if ( $this->scan_for_issues() ) {
-			$this->restore_backup( $path );
-			return false;
-		}
-
-		return true;
+		return 'written';
 	}
 
 	/**
@@ -467,14 +489,22 @@ class Updater {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param string $path Htaccess file path.
-	 * @return bool True if backup was written (or updated), false on failure.
+	 * @param string      $path    Htaccess file path.
+	 * @param string|null $current Contents already read under the lock. Read from disk when null.
+	 * @return bool True if the backup is up to date (or was kept), false on failure.
 	 */
-	protected function refresh_single_backup( $path ) {
+	protected function refresh_single_backup( $path, $current = null ) {
 		$backup = $this->get_backup_path( $path );
 
-		// Read current .htaccess (empty string if missing/unreadable is acceptable).
-		$current = $this->read_file( $path );
+		if ( null === $current ) {
+			$current = $this->read_file( $path );
+		}
+
+		// An empty file has nothing worth keeping: leave the existing backup
+		// in place rather than replace a good copy with nothing.
+		if ( '' === trim( (string) $current ) ) {
+			return true;
+		}
 
 		// Only replace the backup with content that is known-good, so a bad
 		// read can never overwrite the last good copy.
@@ -507,7 +537,7 @@ class Updater {
 			return false;
 		}
 
-		return $this->write_file_atomic( $path, $buf );
+		return $this->write_locked( $path, $buf );
 	}
 
 	/**
@@ -531,14 +561,142 @@ class Updater {
 		if ( false === $fp ) {
 			return '';
 		}
-		$locked = flock( $fp, LOCK_SH );
-		$buf    = stream_get_contents( $fp );
-		if ( $locked ) {
-			flock( $fp, LOCK_UN );
+		// Without the lock the read could be partial, so treat it as failed.
+		if ( ! flock( $fp, LOCK_SH ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			fclose( $fp );
+			return '';
 		}
+		$buf = stream_get_contents( $fp );
+		flock( $fp, LOCK_UN );
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 		fclose( $fp );
 		return is_string( $buf ) ? $buf : '';
+	}
+
+	/**
+	 * Open a file for an in-place update and take an exclusive lock on it.
+	 *
+	 * The file is updated in place (like WordPress core's insert_with_markers())
+	 * rather than replaced, so other writers that lock the same file stay
+	 * serialized with us and the owner's permissions are kept.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $path File path.
+	 * @return resource|false Locked handle, or false if the file is not writable or cannot be locked.
+	 */
+	protected function open_locked( $path ) {
+		$path = (string) $path;
+		if ( '' === $path || ! $this->is_path_writable( $path ) ) {
+			return false;
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		$fp = fopen( $path, 'c+' );
+		if ( false === $fp ) {
+			return false;
+		}
+		if ( ! flock( $fp, LOCK_EX ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			fclose( $fp );
+			return false;
+		}
+		return $fp;
+	}
+
+	/**
+	 * Release a handle from open_locked().
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param resource $fp Locked handle.
+	 * @return void
+	 */
+	protected function release_lock( $fp ) {
+		fflush( $fp );
+		flock( $fp, LOCK_UN );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $fp );
+	}
+
+	/**
+	 * Read the whole file through a locked handle.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param resource $fp Locked handle.
+	 * @return string|false Contents, or false on failure.
+	 */
+	protected function read_handle( $fp ) {
+		if ( ! rewind( $fp ) ) {
+			return false;
+		}
+		$buf = stream_get_contents( $fp );
+		return is_string( $buf ) ? $buf : false;
+	}
+
+	/**
+	 * Replace the contents of a locked file in place.
+	 *
+	 * If the write fails part-way, the previous contents are written back.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param resource    $fp       Locked handle.
+	 * @param string      $data     New contents.
+	 * @param string|null $previous Contents to put back if the write fails.
+	 * @return bool True when the new contents were written in full.
+	 */
+	protected function write_handle( $fp, $data, $previous = null ) {
+		$data = (string) $data;
+		if ( $this->put_handle( $fp, $data ) ) {
+			return true;
+		}
+		if ( null !== $previous ) {
+			$this->put_handle( $fp, (string) $previous );
+		}
+		return false;
+	}
+
+	/**
+	 * Truncate a locked handle and write data to it.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param resource $fp   Locked handle.
+	 * @param string   $data Contents.
+	 * @return bool
+	 */
+	protected function put_handle( $fp, $data ) {
+		if ( ! rewind( $fp ) || ! ftruncate( $fp, 0 ) ) {
+			return false;
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
+		$bytes = fwrite( $fp, $data );
+		fflush( $fp );
+		return strlen( $data ) === $bytes;
+	}
+
+	/**
+	 * Replace a file's contents in place under an exclusive lock.
+	 *
+	 * Used for restores, so they serialize with other writers and keep permissions.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $path File path.
+	 * @param string $data New contents.
+	 * @return bool
+	 */
+	public function write_locked( $path, $data ) {
+		$fp = $this->open_locked( $path );
+		if ( false === $fp ) {
+			return false;
+		}
+		$previous = $this->read_handle( $fp );
+		$ok       = $this->write_handle( $fp, $data, false === $previous ? null : $previous );
+		$this->release_lock( $fp );
+		return $ok;
 	}
 
 	/**
@@ -582,6 +740,7 @@ class Updater {
 	 *
 	 * Rejects reads that came back empty although the file on disk is not,
 	 * and contents that fail whole-file validation (e.g. a file cut mid-block).
+	 * A file holding only whitespace is not an empty read and is accepted.
 	 *
 	 * @since 1.1.1
 	 *
@@ -591,7 +750,7 @@ class Updater {
 	 */
 	protected function is_safe_base( $path, $text ) {
 		$text = (string) $text;
-		if ( '' === trim( $text ) ) {
+		if ( '' === $text ) {
 			clearstatcache( true, (string) $path );
 			$size = file_exists( $path ) ? (int) filesize( $path ) : 0;
 			return 0 === $size;

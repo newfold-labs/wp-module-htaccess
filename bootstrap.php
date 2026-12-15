@@ -30,7 +30,7 @@ if ( function_exists( 'add_action' ) ) {
 						if ( defined( 'NFD_HTACCESS_MANAGER_DISABLED' ) && NFD_HTACCESS_MANAGER_DISABLED ) {
 							return;
 						}
-						if ( ! apply_filters( 'newfold/htaccess/manager_enabled', true ) ) {
+						if ( ! apply_filters( 'newfold/htaccess/filter/managerEnabled', true ) ) {
 							return;
 						}
 

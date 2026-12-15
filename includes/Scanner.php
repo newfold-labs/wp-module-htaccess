@@ -390,15 +390,17 @@ class Scanner {
 			return $result;
 		}
 
-		// Only restore a backup that is non-empty and passes validation.
-		$backup_text = Text::normalize_lf( $this->read_file( $src ), true );
+		// Only restore a backup that is non-empty and passes validation, and
+		// restore exactly the contents that were validated (not a second read).
+		$backup_raw  = (string) $this->read_file( $src );
+		$backup_text = Text::normalize_lf( $backup_raw, true );
 		if ( '' === trim( $backup_text ) || ! $this->validator->is_valid( $backup_text, array() ) ) {
 			$result['full_file_issues'][] = 'Backup is empty or invalid; not restoring.';
 			return $result;
 		}
 
-		// Restore using Scanner's own helper.
-		if ( ! $this->copy_overwrite( $src, $path ) ) {
+		// Write in place under an exclusive lock, like the Updater.
+		if ( ! $this->updater->write_locked( $path, $backup_raw ) ) {
 			$result['full_file_issues'][] = 'Backup restore failed.';
 			return $result;
 		}

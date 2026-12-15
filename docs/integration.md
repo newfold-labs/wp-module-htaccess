@@ -26,9 +26,10 @@ add_filter( 'nfd_htaccess_known_block_formats', function ( $formats ) {
 
 The module only writes `.htaccess` when it is safe to:
 
-- It reads the file under a shared lock, so it waits for writers that hold an exclusive lock (WordPress core `insert_with_markers()`, plugins using `file_put_contents( ..., LOCK_EX )`).
+- It holds an exclusive lock on `.htaccess` from the read until the write is done and updates the file in place, the same way WordPress core's `insert_with_markers()` does. Writers that also lock the file (core, plugins using `file_put_contents( ..., LOCK_EX )`) wait for it, so it never reads their half-written file or overwrites their change with an older copy. If the lock can't be taken, it doesn't write.
 - It does not write if the read came back empty while the file on disk is not empty, or if the current file fails whole-file validation (for example a file cut off in the middle of a block).
-- It refreshes `.htaccess.nfd-backup` only from content that validates, and it never restores an empty or invalid backup (rollback after a failed write, and the daily scan).
+- It refreshes `.htaccess.nfd-backup` only from content that validates, and an empty `.htaccess` never replaces the backup.
+- It never restores an empty or invalid backup (rollback after a failed write, and the daily scan), and it restores exactly the contents it validated, in place under the lock.
 - It leaves a read-only `.htaccess` (for example `chmod 444`) alone.
 
 ## Turning the module off
@@ -40,7 +41,7 @@ define( 'NFD_HTACCESS_MANAGER_DISABLED', true ); // wp-config.php
 ```
 
 ```php
-add_filter( 'newfold/htaccess/manager_enabled', '__return_false' );
+add_filter( 'newfold/htaccess/filter/managerEnabled', '__return_false' );
 ```
 
 Both skip booting the manager: no admin, shutdown or cron writes and no deactivation clean-up. Setting `wp-module-htaccess` to `false` in the `newfold_active_modules` option has the same effect.
