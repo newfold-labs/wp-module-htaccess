@@ -271,7 +271,6 @@ class Updater {
 		return $final;
 	}
 
-
 	/**
 	 * Apply regex patches provided by fragments (optional patches()).
 	 *

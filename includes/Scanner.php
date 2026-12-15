@@ -344,11 +344,13 @@ class Scanner {
 		$pre                = (array) $this->diagnose( $context );
 		$result['precheck'] = $pre;
 
-		// Restore only a file that fails validation AND is not serving fine:
+		// Restore only a file that fails validation AND makes the site return a 5xx:
 		// a validator false positive on a working site must not roll the file
 		// back to an old backup, and a 5xx with a valid file is not a file problem.
+		// A failed loopback (status 0: blocked request, SSL error, no home URL)
+		// says nothing about the file, so it never triggers a restore.
 		$bad_http      = isset( $pre['http_status'] ) && $pre['http_status'] >= 500 && $pre['http_status'] < 600;
-		$needs_restore = empty( $pre['file_valid'] ) && ( $bad_http || empty( $pre['reachable'] ) );
+		$needs_restore = empty( $pre['file_valid'] ) && $bad_http;
 
 		$path = $this->get_htaccess_path();
 		if ( '' === $path ) {

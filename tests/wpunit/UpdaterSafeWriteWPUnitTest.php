@@ -371,12 +371,18 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$theirs     = "# BEGIN Theirs\nHeader set Z \"3\"\n# END Theirs\n";
 		$path       = $this->path;
 		$process    = null;
+		$probe      = null;
 		$seen_while = null;
-		$on_read    = function ( $fp, $raw ) use ( &$process, &$seen_while, $path, $theirs ) {
-			$cmd     = escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( 'file_put_contents( $argv[1], $argv[2], LOCK_EX );' )
-				. ' ' . escapeshellarg( $path ) . ' ' . escapeshellarg( $theirs );
-			$process = proc_open( $cmd, array(), $pipes );
-			usleep( 300000 );
+		// The child first reports whether a non-blocking lock would block, then does a normal LOCK_EX write.
+		$child   = '$f = fopen( $argv[1], "r" ); echo ( ! flock( $f, LOCK_SH | LOCK_NB, $wb ) && $wb ) ? "blocked" : "free", "\n"; fclose( $f ); file_put_contents( $argv[1], $argv[2], LOCK_EX );';
+		$on_read = function ( $fp, $raw ) use ( &$process, &$probe, &$seen_while, $path, $theirs, $child ) {
+			$cmd = escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $child ) . ' ' . escapeshellarg( $path ) . ' ' . escapeshellarg( $theirs );
+			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.system_calls_proc_open -- spawns a second PHP process to test cross-process locking.
+			$process = proc_open( $cmd, array( 1 => array( 'pipe', 'w' ) ), $pipes );
+			// Wait for the child's probe, which runs while we still hold the lock.
+			$probe = trim( (string) fgets( $pipes[1] ) );
+			fclose( $pipes[1] );
+			usleep( 100000 );
 			clearstatcache();
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- reading a local fixture.
 			$seen_while = (string) file_get_contents( $path );
@@ -386,7 +392,8 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertTrue( $this->updater( false, $on_read )->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
 		proc_close( $process );
 
-		// While we held the lock the other process could not write ...
+		// The other process really was locked out while we held the lock ...
+		$this->assertSame( 'blocked', $probe );
 		$this->assertSame( self::GOOD, $seen_while );
 		// ... and once we released it, its write landed on the live file.
 		$this->assertSame( $theirs, $this->get( $this->path ) );
@@ -556,7 +563,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->put( $this->path, $broken );
 		$this->put( $this->backup_path(), substr( self::GOOD, 0, 60 ) );
 
-		$result = $this->scanner()->restore_latest_backup_verified( $this->context(), array(), '1.1.1' );
+		$result = $this->scanner( null, 500 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
 
 		$this->assertFalse( $result['restored'] );
 		$this->assertContains( 'Backup is empty or invalid; not restoring.', $result['full_file_issues'] );
@@ -572,7 +579,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->put( $this->path, "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\n" );
 		$this->put( $this->backup_path(), self::GOOD );
 
-		$result = $this->scanner()->restore_latest_backup_verified( $this->context(), array(), '1.1.1' );
+		$result = $this->scanner( null, 500 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
 
 		$this->assertTrue( $result['restored'] );
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
@@ -590,7 +597,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->put( $this->backup_path(), self::GOOD );
 		chmod( $this->path, 0444 );
 
-		$result = $this->scanner()->restore_latest_backup_verified( $this->context(), array(), '1.1.1' );
+		$result = $this->scanner( null, 500 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
 
 		$this->assertFalse( $result['restored'] );
 		$this->assertSame( $broken, $this->get( $this->path ) );
@@ -606,7 +613,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->put( $this->backup_path(), "# BEGIN Old\nHeader set O \"0\"\n# END Old\n" );
 		$partial = substr( self::GOOD, 0, 60 );
 
-		$result = $this->scanner( $partial )->restore_latest_backup_verified( $this->context(), array(), '1.1.1' );
+		$result = $this->scanner( $partial, 500 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
 
 		$this->assertFalse( $result['restored'] );
 		$this->assertContains( 'File is valid when re-read under lock; not restoring.', $result['full_file_issues'] );
@@ -642,5 +649,21 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 
 		$this->assertTrue( $result['restored'] );
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A failed loopback request (status 0) is not a reason to restore.
+	 *
+	 * @return void
+	 */
+	public function test_daily_restore_leaves_a_flagged_file_alone_when_the_loopback_fails() {
+		$flagged = self::GOOD . "# BEGIN custom redirects\nRedirect 301 /a /b\n";
+		$this->put( $this->path, $flagged );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		$result = $this->scanner( null, 0 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+
+		$this->assertFalse( $result['restored'] );
+		$this->assertSame( $flagged, $this->get( $this->path ) );
 	}
 }

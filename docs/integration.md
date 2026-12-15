@@ -34,7 +34,7 @@ The module only writes `.htaccess` when it is safe to:
 - It refreshes `.htaccess.nfd-backup` only from content that validates, and an empty `.htaccess` never replaces the backup.
 - It never restores an empty or invalid backup, and it restores exactly the contents it validated, in place under the lock.
 - Rollback after a failed health check only restores if the file still holds what this module just wrote, so a change another writer made in the meantime is kept.
-- The daily scan restores the backup only when the file fails validation **and** the site is failing (HTTP 5xx or unreachable). It re-checks the file under the lock before it writes. A flagged file on a working site is left alone, so a validator false positive can't roll a working file back to an older backup.
+- The daily scan restores the backup only when the file fails validation **and** the site is returning HTTP 5xx. A failed request to the site itself (blocked, SSL error) is not enough. It re-checks the file under the lock before it writes. A flagged file on a working site is left alone, so a validator false positive can't roll a working file back to an older backup.
 - It leaves a read-only `.htaccess` (for example `chmod 444`) alone.
 
 ## Turning the module off
