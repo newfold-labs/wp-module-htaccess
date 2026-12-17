@@ -1078,47 +1078,40 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 
 	/**
 	 * After an interrupted write left a valid-looking partial file, the next run
-	 * puts the previous contents back before building on the file or backing it up.
+	 * does not copy that file into the backup: the last good backup survives.
 	 *
 	 * @return void
 	 */
-	public function test_an_interrupted_write_is_recovered_before_the_backup_is_refreshed() {
+	public function test_an_interrupted_write_never_replaces_the_backup() {
 		$extra   = "# BEGIN X\nHeader set X \"1\"\n# END X\n# BEGIN Y\nHeader set Y \"1\"\n# END Y\n";
 		$to      = self::GOOD . $extra;
 		$partial = self::GOOD . "# BEGIN X\nHeader set X \"1\"\n# END X\n";
-		$updater = $this->updater();
 
-		// State left by a process killed mid-write: the note, the backup of the
-		// previous contents, and a live file that stops at a block boundary.
-		$this->assertTrue( $updater->call( 'write_journal', $this->path, self::GOOD, $to ) );
+		// State left by a process killed mid-write: the note (hash of what was
+		// being written), the backup of the previous contents, and a live file
+		// that stops at a block boundary.
+		$this->put( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending', hash( 'sha256', $to ) );
 		$this->put( $this->backup_path(), self::GOOD );
 		$this->put( $this->path, $partial );
 
-		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertTrue( $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
 
-		$after = $this->get( $this->path );
 		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
-		$this->assertStringStartsWith( self::GOOD, $after );
-		$this->assertStringNotContainsString( '# BEGIN X', $after );
-		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $after );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
+		// This write finished, so its note is gone and later runs refresh the backup again.
 		$this->assertFileDoesNotExist( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
 	}
 
 	/**
-	 * A stale note does not undo a file another writer replaced since.
+	 * A note whose write did finish is cleared and the backup refreshed as usual.
 	 *
 	 * @return void
 	 */
-	public function test_a_stale_pending_note_keeps_another_writers_file() {
-		$theirs  = self::GOOD . "# BEGIN Theirs\nHeader set Z \"3\"\n# END Theirs\n";
-		$updater = $this->updater();
+	public function test_a_note_for_a_finished_write_is_cleared() {
+		$this->put( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending', hash( 'sha256', self::GOOD ) );
 
-		$this->assertTrue( $updater->call( 'write_journal', $this->path, "# BEGIN Old\n# END Old\n", "# BEGIN New\n# END New\n" ) );
-		$this->put( $this->path, $theirs );
-
-		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
-		$this->assertStringStartsWith( $theirs, $this->get( $this->path ) );
-		$this->assertSame( $theirs, $this->get( $this->backup_path() ) );
+		$this->assertTrue( $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
 		$this->assertFileDoesNotExist( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
 	}
 
