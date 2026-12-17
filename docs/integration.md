@@ -51,4 +51,4 @@ add_filter( 'newfold/htaccess/filter/managerEnabled', '__return_false' );
 
 Both skip booting the manager: no admin, shutdown or cron writes and no deactivation clean-up. Set the constant in `wp-config.php`, or add the filter from a plugin or mu-plugin. Don't add it from a theme, because themes load after the module has booted. Setting `wp-module-htaccess` to `false` in the `newfold_active_modules` option has the same effect.
 
-An `nfd_htaccess_daily_scan` event that was already scheduled stays in the cron list while the module is off, but nothing handles it, so it does nothing.
+An `nfd_htaccess_daily_scan` event that was already scheduled stays in the cron list while the module is off, but nothing handles it, so it does nothing. Other modules can keep calling `Api::register()` while it's off; their fragments are kept in the `early_fragments` site option, one entry per fragment ID, so it doesn't grow, and they're applied if the module is switched back on.
