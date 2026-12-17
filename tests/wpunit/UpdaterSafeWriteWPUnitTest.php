@@ -433,6 +433,39 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	}
 
 	/**
+	 * The other direction of the original race: another process is mid-write
+	 * under LOCK_EX (like Really Simple Security). We wait and build on its
+	 * finished file, never on the half it has written so far.
+	 *
+	 * @return void
+	 */
+	public function test_apply_waits_for_another_process_mid_write() {
+		if ( ! function_exists( 'proc_open' ) ) {
+			$this->markTestSkipped( 'proc_open() is not available.' );
+		}
+
+		$theirs = self::GOOD . "# BEGIN Theirs\nHeader set Z \"3\"\n# END Theirs\n";
+		$half   = (int) ( strlen( $theirs ) / 2 );
+		// Truncate, write half, pause, write the rest: all while holding LOCK_EX.
+		$child = '$f = fopen( $argv[1], "c+" ); flock( $f, LOCK_EX ); ftruncate( $f, 0 ); fwrite( $f, substr( $argv[2], 0, (int) $argv[3] ) ); fflush( $f ); echo "locked\n"; usleep( 300000 ); fwrite( $f, substr( $argv[2], (int) $argv[3] ) ); fflush( $f ); flock( $f, LOCK_UN );';
+		$cmd   = escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $child ) . ' ' . escapeshellarg( $this->path ) . ' ' . escapeshellarg( $theirs ) . ' ' . $half;
+
+		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.system_calls_proc_open -- spawns a second PHP process to test cross-process locking.
+		$process = proc_open( $cmd, array( 1 => array( 'pipe', 'w' ) ), $pipes );
+		$this->assertSame( 'locked', trim( (string) fgets( $pipes[1] ) ) );
+		fclose( $pipes[1] );
+
+		$result = $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+		proc_close( $process );
+
+		$this->assertTrue( $result );
+		$after = $this->get( $this->path );
+		$this->assertStringStartsWith( $theirs, $after );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $after );
+		$this->assertSame( $theirs, $this->get( $this->backup_path() ) );
+	}
+
+	/**
 	 * A lock held elsewhere makes the update give up after the timeout, not hang.
 	 *
 	 * @return void
