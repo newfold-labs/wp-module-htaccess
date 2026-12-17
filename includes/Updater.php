@@ -91,9 +91,13 @@ class Updater {
 		$context   = Context::from_wp( array() );
 		$fragments = Api::registry()->enabled_fragments( $context );
 
+		// One lock budget for the whole call (preview read + exclusive lock),
+		// so a contended file costs at most $lock_timeout seconds in total.
+		$deadline = microtime( true ) + (float) $this->lock_timeout;
+
 		// Cheap pre-check without the exclusive lock: most calls (e.g. the
 		// admin_init reconcile) change nothing and should not lock the file.
-		$preview = $this->read_file( $path );
+		$preview = $this->read_file( $path, $deadline );
 		if ( '' !== $preview && $this->is_safe_base( $path, $preview ) ) {
 			$planned = $this->plan_managed_block( $preview, $body, $host, $version, $legacy_labels, $context, $fragments );
 			if ( null === $planned ) {
@@ -106,7 +110,7 @@ class Updater {
 		// plugins using file_put_contents( ..., LOCK_EX )) can neither be read
 		// half-written nor have its change overwritten by our older copy.
 		// Opening fails for a read-only (e.g. 0444) .htaccess, which is left alone.
-		$fp = $this->open_locked( $path );
+		$fp = $this->open_locked( $path, $deadline );
 		if ( false === $fp ) {
 			return false;
 		}
@@ -114,8 +118,9 @@ class Updater {
 		$current_raw = $this->read_handle( $fp );
 
 		// Never build on a broken read or a broken file: writing it back would
-		// make a truncation permanent (and copy it into the backup).
-		if ( false === $current_raw || ! $this->is_safe_base( $path, $current_raw ) ) {
+		// make a truncation permanent (and copy it into the backup). A short read
+		// can end on a valid boundary, so its length is checked against the file size.
+		if ( ! $this->is_complete_read( $fp, $current_raw ) || ! $this->is_safe_base( $path, $current_raw ) ) {
 			$this->release_lock( $fp );
 			return false;
 		}
@@ -135,10 +140,18 @@ class Updater {
 		}
 
 		// Post-write health check (after releasing the lock: it makes a loopback
-		// request). Roll back only if the file still holds what we wrote, so a
-		// change another writer made in the meantime is never undone.
+		// request). Roll back to the exact pre-write contents held in memory, not
+		// the shared backup file: the backup is kept as is for an empty file, and
+		// another request may have replaced it since. Roll back only if the file
+		// still holds what we wrote, so another writer's later change is kept.
 		if ( $this->scan_for_issues() ) {
-			$this->restore_backup( $path, $final );
+			$this->write_locked(
+				$path,
+				$current_raw,
+				static function ( $current ) use ( $final ) {
+					return $current === $final;
+				}
+			);
 			return false;
 		}
 
@@ -585,10 +598,11 @@ class Updater {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param string $path File path.
+	 * @param string     $path     File path.
+	 * @param float|null $deadline Optional microtime() by which the lock must be taken.
 	 * @return string
 	 */
-	protected function read_file( $path ) {
+	protected function read_file( $path, $deadline = null ) {
 		$path = (string) $path;
 		if ( '' === $path || ! is_readable( $path ) ) {
 			return '';
@@ -602,20 +616,25 @@ class Updater {
 			return '';
 		}
 		// If the lock times out, the read could be partial, so treat it as failed.
-		// Where locking isn't supported at all, read anyway: callers validate the text.
-		$locked = $this->acquire_lock( $fp, LOCK_SH );
+		// Where locking isn't supported at all, read anyway: this read never leads
+		// to a write by itself (writes re-read under open_locked(), which fails
+		// closed), and a short read is still caught by the size check.
+		$locked = $this->acquire_lock( $fp, LOCK_SH, $deadline );
 		if ( false === $locked ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			return '';
 		}
 		$buf = stream_get_contents( $fp );
+		if ( ! $this->is_complete_read( $fp, $buf ) ) {
+			$buf = '';
+		}
 		if ( $locked ) {
 			flock( $fp, LOCK_UN );
 		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 		fclose( $fp );
-		return is_string( $buf ) ? $buf : '';
+		return (string) $buf;
 	}
 
 	/**
@@ -627,10 +646,11 @@ class Updater {
 	 *
 	 * @since 1.1.1
 	 *
-	 * @param string $path File path.
+	 * @param string     $path     File path.
+	 * @param float|null $deadline Optional microtime() by which the lock must be taken.
 	 * @return resource|false Locked handle, or false if the file is not writable or cannot be locked.
 	 */
-	protected function open_locked( $path ) {
+	protected function open_locked( $path, $deadline = null ) {
 		$path = (string) $path;
 		if ( '' === $path || ! $this->is_path_writable( $path ) ) {
 			return false;
@@ -640,10 +660,10 @@ class Updater {
 		if ( false === $fp ) {
 			return false;
 		}
-		// Timed out: give up without writing rather than block the request.
-		// Locking not supported by the filesystem: carry on; the content checks
-		// (is_safe_base(), backup validation) still apply.
-		if ( false === $this->acquire_lock( $fp, LOCK_EX ) ) {
+		// Fail closed: if the lock times out, or the filesystem can't lock at all,
+		// don't write. Without the lock a concurrent writer's change could be lost
+		// or a valid-looking partial file built on, and validation can't catch both.
+		if ( true !== $this->acquire_lock( $fp, LOCK_EX, $deadline ) ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			return false;
@@ -660,12 +680,15 @@ class Updater {
 	 *
 	 * @since 1.1.1
 	 *
-	 * @param resource $fp        Open handle.
-	 * @param int      $operation LOCK_SH or LOCK_EX.
+	 * @param resource   $fp        Open handle.
+	 * @param int        $operation LOCK_SH or LOCK_EX.
+	 * @param float|null $deadline  Optional microtime() to give up at; defaults to now + $lock_timeout.
 	 * @return bool|null True when locked, false on timeout, null when the filesystem does not support locking.
 	 */
-	protected function acquire_lock( $fp, $operation ) {
-		$deadline = microtime( true ) + (float) $this->lock_timeout;
+	protected function acquire_lock( $fp, $operation, $deadline = null ) {
+		if ( null === $deadline ) {
+			$deadline = microtime( true ) + (float) $this->lock_timeout;
+		}
 		do {
 			$would_block = 0;
 			if ( flock( $fp, $operation | LOCK_NB, $would_block ) ) {
@@ -709,6 +732,26 @@ class Updater {
 		}
 		$buf = stream_get_contents( $fp );
 		return is_string( $buf ) ? $buf : false;
+	}
+
+	/**
+	 * Whether a read returned the whole file: a string as long as the file is.
+	 *
+	 * A short read can stop on a valid boundary and pass validation, so the
+	 * length is compared with the size of the open handle.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param resource     $fp  Handle the text was read from.
+	 * @param string|false $buf Contents read.
+	 * @return bool
+	 */
+	protected function is_complete_read( $fp, $buf ) {
+		if ( ! is_string( $buf ) ) {
+			return false;
+		}
+		$stat = fstat( $fp );
+		return is_array( $stat ) && isset( $stat['size'] ) && strlen( $buf ) === (int) $stat['size'];
 	}
 
 	/**
@@ -778,7 +821,7 @@ class Updater {
 			return false;
 		}
 		$current = $this->read_handle( $fp );
-		if ( false === $current || ( null !== $guard && ! call_user_func( $guard, $current ) ) ) {
+		if ( ! $this->is_complete_read( $fp, $current ) || ( null !== $guard && ! call_user_func( $guard, $current ) ) ) {
 			$this->release_lock( $fp );
 			return false;
 		}

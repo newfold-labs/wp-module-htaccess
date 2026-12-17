@@ -341,6 +341,39 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	}
 
 	/**
+	 * Rollback restores the empty pre-write file, not an older backup.
+	 *
+	 * @return void
+	 */
+	public function test_rollback_of_an_empty_file_restores_empty_not_the_old_backup() {
+		$old = "# BEGIN Old\nHeader set O \"0\"\n# END Old\n";
+		$this->put( $this->path, '' );
+		$this->put( $this->backup_path(), $old );
+
+		$this->assertFalse( $this->updater( true )->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( '', $this->get( $this->path ) );
+		$this->assertSame( $old, $this->get( $this->backup_path() ) );
+	}
+
+	/**
+	 * Rollback uses its own pre-write snapshot even if the shared backup was replaced meanwhile.
+	 *
+	 * @return void
+	 */
+	public function test_rollback_ignores_a_backup_replaced_by_another_request() {
+		$other  = "# BEGIN Other\nHeader set Y \"2\"\n# END Other\n";
+		$backup = $this->backup_path();
+		$issue  = function () use ( $backup, $other ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- simulating a concurrent update.
+			file_put_contents( $backup, $other );
+			return true;
+		};
+
+		$this->assertFalse( $this->updater( $issue )->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
 	 * Rollback does not undo a change another writer made after our write.
 	 *
 	 * @return void
@@ -418,8 +451,58 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		fclose( $holder );
 
 		$this->assertFalse( $result );
-		$this->assertLessThan( 3.0, $elapsed );
+		// One shared budget for the preview read and the exclusive lock: ~0.3s, not 0.6s.
+		$this->assertLessThan( 0.5, $elapsed );
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * Where the filesystem can't lock at all, the update fails closed.
+	 *
+	 * @return void
+	 */
+	public function test_no_write_when_locking_is_not_supported() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function acquire_lock( $fp, $operation, $deadline = null ) {
+				return null;
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+		$this->assertFileDoesNotExist( $this->backup_path() );
+	}
+
+	/**
+	 * A short read that stops on a valid boundary is still refused.
+	 *
+	 * @return void
+	 */
+	public function test_apply_refuses_a_short_read_that_looks_valid() {
+		$second = "# BEGIN Second\nHeader set S \"2\"\n# END Second\n";
+		$this->put( $this->path, self::GOOD . $second );
+		$on_read = function () {
+			return self::GOOD;
+		};
+
+		$this->assertFalse( $this->updater( false, $on_read )->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( self::GOOD . $second, $this->get( $this->path ) );
+		$this->assertFileDoesNotExist( $this->backup_path() );
 	}
 
 	/**
@@ -443,7 +526,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			protected function get_htaccess_path() {
 				return $this->test_path;
 			}
-			protected function open_locked( $path ) {
+			protected function open_locked( $path, $deadline = null ) {
 				return false;
 			}
 		};
@@ -604,8 +687,8 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	}
 
 	/**
-	 * A partial unlocked read does not make the daily restore replace a file
-	 * that is valid once re-read under the lock.
+	 * A partial unlocked read does not make the daily restore replace the
+	 * (different) file found under the lock.
 	 *
 	 * @return void
 	 */
@@ -616,8 +699,26 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$result = $this->scanner( $partial, 500 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
 
 		$this->assertFalse( $result['restored'] );
-		$this->assertContains( 'File is valid when re-read under lock; not restoring.', $result['full_file_issues'] );
+		$this->assertContains( 'File changed since it was checked; not restoring.', $result['full_file_issues'] );
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A later writer's different (also flagged) file is not replaced by the backup.
+	 *
+	 * @return void
+	 */
+	public function test_daily_restore_keeps_a_different_flagged_file_written_later() {
+		$checked = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\n";
+		$later   = self::GOOD . "# BEGIN custom redirects\nRedirect 301 /a /b\n";
+		$this->put( $this->path, $later );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		$result = $this->scanner( $checked, 500 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+
+		$this->assertFalse( $result['restored'] );
+		$this->assertContains( 'File changed since it was checked; not restoring.', $result['full_file_issues'] );
+		$this->assertSame( $later, $this->get( $this->path ) );
 	}
 
 	/**
@@ -633,6 +734,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$result = $this->scanner( null, 200 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
 
 		$this->assertFalse( $result['restored'] );
+		$this->assertContains( 'File fails validation but the site returned HTTP 200, not a 5xx; left as is, not restored.', $result['full_file_issues'] );
 		$this->assertSame( $flagged, $this->get( $this->path ) );
 	}
 

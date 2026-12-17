@@ -2,7 +2,7 @@
 name: wp-module-htaccess
 title: Integration
 description: How the module registers and integrates.
-updated: 2026-12-15
+updated: 2026-12-17
 ---
 
 # Integration
@@ -27,14 +27,14 @@ add_filter( 'nfd_htaccess_known_block_formats', function ( $formats ) {
 The module only writes `.htaccess` when it is safe to:
 
 - It holds an exclusive lock on `.htaccess` from the read until the write is done, the same way WordPress core's `insert_with_markers()` does. Writers that also lock the file (core, plugins using `file_put_contents( ..., LOCK_EX )`) wait for it, so it never reads their half-written file or overwrites their change with an older copy.
-- It waits up to 3 seconds for the lock. If the lock is still held after that, it skips the write and tries again on the next run. If the filesystem doesn't support locking at all, it carries on without the lock and relies on the validation checks below.
-- Plugin fragments and the request context are worked out before the lock is taken, and an unlocked read first checks whether anything would change, so a no-op run doesn't lock or rewrite the file.
+- It waits up to 3 seconds in total for its locks (one budget shared by the pre-check read and the exclusive lock). If the file is still locked after that, it skips the write and tries again on the next run. If the filesystem doesn't support locking at all, it fails closed: it doesn't write, because validation alone can't prevent a lost update.
+- Plugin fragments and the request context are worked out before the lock is taken, and a read under a shared lock first checks whether anything would change, so a no-op run doesn't lock or rewrite the file.
 - It writes in place (overwrite from the start, then trim to the new length), so the file keeps its inode, owner and permissions. A reader that doesn't lock the file (for example Apache) could see the file mid-write. Each write is a single short `fwrite`, so that window is small, and it's the same trade-off core makes.
-- It does not write if the read came back empty while the file on disk is not empty, or if the current file fails whole-file validation (for example a file cut off in the middle of a block).
+- It does not write if the read is shorter than the file (a short read can stop on a valid boundary), if it came back empty while the file on disk is not empty, or if the current file fails whole-file validation (for example a file cut off in the middle of a block).
 - It refreshes `.htaccess.nfd-backup` only from content that validates, and an empty `.htaccess` never replaces the backup.
 - It never restores an empty or invalid backup, and it restores exactly the contents it validated, in place under the lock.
-- Rollback after a failed health check only restores if the file still holds what this module just wrote, so a change another writer made in the meantime is kept.
-- The daily scan restores the backup only when the file fails validation **and** the site is returning HTTP 5xx. A failed request to the site itself (blocked, SSL error) is not enough. It re-checks the file under the lock before it writes. A flagged file on a working site is left alone, so a validator false positive can't roll a working file back to an older backup.
+- Rollback after a failed health check puts back the exact pre-write contents it held in memory (even an empty file), not the shared backup file, which another request may have replaced. It only does so if the file still holds what this module just wrote, so a change another writer made in the meantime is kept.
+- The daily scan restores the backup only when the file fails validation **and** the site is returning HTTP 5xx. A failed request to the site itself (blocked, SSL error) is not enough. Under the lock it restores only if the file still holds exactly the contents it checked, so any later change by another writer is kept. A flagged file on a working site is left alone, so a validator false positive can't roll a working file back to an older backup; the skipped restore is reported in the result (and shown by `wp newfold htaccess restore`).
 - It leaves a read-only `.htaccess` (for example `chmod 444`) alone.
 
 ## Turning the module off

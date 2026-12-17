@@ -73,6 +73,7 @@ class Scanner {
 	 *   @type string[] file_issues  Validator errors (empty if none).
 	 *   @type int      http_status  HTTP status code from HEAD to home (0 if request failed).
 	 *   @type bool     reachable    True if status is 200-399 (best-effort).
+	 *   @type string   file_sha256  SHA-256 of the contents that were checked ('' if unread).
 	 * }
 	 */
 	public function diagnose( $context ) {
@@ -81,6 +82,7 @@ class Scanner {
 			'file_issues' => array(),
 			'http_status' => 0,
 			'reachable'   => false,
+			'file_sha256' => '',
 		);
 
 		$path = $this->get_htaccess_path();
@@ -89,8 +91,9 @@ class Scanner {
 			return $result;
 		}
 
-		$text = $this->read_file( $path );
-		$text = Text::normalize_lf( $text, true );
+		$raw                   = (string) $this->read_file( $path );
+		$result['file_sha256'] = hash( 'sha256', $raw );
+		$text                  = Text::normalize_lf( $raw, true );
 		if ( '' === $text ) {
 			$result['file_issues'][] = 'File is empty or unreadable.';
 		} elseif ( $this->validator->is_valid( $text, array() ) ) {
@@ -369,6 +372,13 @@ class Scanner {
 
 			$result['full_file_valid']  = (bool) $pre['file_valid'];
 			$result['full_file_issues'] = (array) ( $pre['file_issues'] ?? array() );
+			if ( empty( $pre['file_valid'] ) ) {
+				// Make the skipped restore visible (CLI prints these as warnings).
+				$result['full_file_issues'][] = sprintf(
+					'File fails validation but the site returned HTTP %d, not a 5xx; left as is, not restored.',
+					(int) ( $pre['http_status'] ?? 0 )
+				);
+			}
 			return $result;
 		}
 
@@ -404,23 +414,23 @@ class Scanner {
 		}
 
 		// Write in place under an exclusive lock, like the Updater, and only if
-		// the file still fails validation when re-read under that lock: the
-		// diagnose() read above is unlocked and may have caught another writer
-		// mid-write, whose finished file must not be replaced by an old backup.
-		$validator   = $this->validator;
-		$still_valid = false;
-		$guard       = static function ( $current ) use ( $validator, &$still_valid ) {
-			$text = Text::normalize_lf( (string) $current, true );
-			if ( '' !== $text && $validator->is_valid( $text, array() ) ) {
-				$still_valid = true;
+		// the file still holds exactly the contents diagnose() judged broken: that
+		// read is unlocked and may have caught another writer mid-write, and any
+		// later change (valid or not) is someone else's and must not be replaced
+		// by an old backup.
+		$checked_sha = (string) ( $pre['file_sha256'] ?? '' );
+		$changed     = false;
+		$guard       = static function ( $current ) use ( $checked_sha, &$changed ) {
+			if ( '' === $checked_sha || ! hash_equals( $checked_sha, hash( 'sha256', (string) $current ) ) ) {
+				$changed = true;
 				return false;
 			}
 			return true;
 		};
 
 		if ( ! $this->updater->write_locked( $path, $backup_raw, $guard ) ) {
-			$result['full_file_issues'][] = $still_valid
-				? 'File is valid when re-read under lock; not restoring.'
+			$result['full_file_issues'][] = $changed
+				? 'File changed since it was checked; not restoring.'
 				: 'Backup restore failed.';
 			return $result;
 		}
