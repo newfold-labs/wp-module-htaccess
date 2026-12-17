@@ -140,7 +140,13 @@ class Updater {
 		// admin_init reconcile) change nothing and should not lock the file.
 		// Skip the shortcut while a pending-write note exists: the locked path
 		// must decide whether an earlier write finished.
-		$preview = file_exists( $this->get_pending_note_path( $path ) ) ? '' : $this->read_file( $path, $deadline );
+		$note    = $this->get_pending_note_path( $path );
+		$preview = file_exists( $note ) ? '' : $this->read_file( $path, $deadline );
+		// A note can appear while the shared-lock read waits: check again.
+		clearstatcache( true, $note );
+		if ( '' !== $preview && file_exists( $note ) ) {
+			$preview = '';
+		}
 		if ( '' !== $preview ) {
 			// A complete read under the shared lock that fails validation: the
 			// locked path would refuse too, so don't take the exclusive lock.
@@ -934,12 +940,18 @@ class Updater {
 	 */
 	protected function last_write_finished( $path, $current ) {
 		$note = $this->get_pending_note_path( $path );
-		if ( ! is_readable( $note ) ) {
+		clearstatcache( true, $note );
+		if ( ! file_exists( $note ) ) {
 			return true;
 		}
+		// A note we can't read (e.g. written by another system user) is treated
+		// as an unfinished write: fail closed rather than ignore it.
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- 64-byte local file next to .htaccess.
-		$expected = trim( (string) file_get_contents( $note ) );
-		$finished = hash_equals( $expected, hash( 'sha256', (string) $current ) );
+		$expected = is_readable( $note ) ? file_get_contents( $note ) : false;
+		if ( ! is_string( $expected ) || '' === trim( $expected ) ) {
+			return false;
+		}
+		$finished = hash_equals( trim( $expected ), hash( 'sha256', (string) $current ) );
 		if ( ! $finished ) {
 			// Put back to the pre-write contents (e.g. a manual restore).
 			$backup   = $this->get_backup_path( $path );

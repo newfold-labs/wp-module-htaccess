@@ -1203,4 +1203,26 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertSame( $theirs, $this->get( $this->path ) );
 		$this->assertFileDoesNotExist( $this->backup_path() );
 	}
+
+	/**
+	 * A pending note that exists but can't be read fails closed.
+	 *
+	 * @return void
+	 */
+	public function test_an_unreadable_pending_note_fails_closed() {
+		$this->skip_if_root();
+		$note = $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending';
+		$this->put( $note, hash( 'sha256', 'something else' ) );
+		chmod( $note, 0000 );
+
+		$updater = $this->updater();
+		$result  = $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+		chmod( $note, 0644 );
+
+		$this->assertFalse( $result );
+		$this->assertStringContainsString( 'may not have finished', $updater->get_last_error() );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+		$this->assertFileDoesNotExist( $this->backup_path() );
+		$this->assertFileExists( $note );
+	}
 }
