@@ -1335,12 +1335,18 @@ class Updater {
 			$this->delete_quietly( $tmp );
 			return false;
 		}
-		fflush( $fp );
+		// Every step must succeed, and the tmp file must hold all of $data,
+		// before it may replace the target.
+		$flushed = fflush( $fp );
 		// Try to fsync for extra safety (ignored if not supported).
-		if ( function_exists( 'fsync' ) ) {
+		if ( $flushed && function_exists( 'fsync' ) ) {
 			fsync( $fp );
 		}
-		fclose( $fp );
+		$closed = fclose( $fp );
+		if ( ! $flushed || ! $closed || ! $this->is_complete_tmp_file( $tmp, (string) $data ) ) {
+			$this->delete_quietly( $tmp );
+			return false;
+		}
 
 		// Apply old mode to tmp (best effort).
 		if ( null !== $mode ) {
@@ -1360,6 +1366,20 @@ class Updater {
 		return false;
 	}
 
+
+	/**
+	 * Whether a freshly written tmp file holds exactly $data's length.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $tmp  Tmp file path.
+	 * @param string $data Data written.
+	 * @return bool
+	 */
+	protected function is_complete_tmp_file( $tmp, $data ) {
+		clearstatcache( true, $tmp );
+		return file_exists( $tmp ) && strlen( (string) $data ) === filesize( $tmp );
+	}
 
 	/**
 	 * Run a post-write health check using the Scanner.

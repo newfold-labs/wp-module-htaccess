@@ -1454,4 +1454,41 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
 		$this->assertStringContainsString( 'may not have finished', $updater->get_last_error() );
 	}
+
+	/**
+	 * If the backup's tmp file isn't complete, the old backup is kept and nothing is written.
+	 *
+	 * @return void
+	 */
+	public function test_an_incomplete_backup_tmp_file_keeps_the_old_backup() {
+		$old = "# BEGIN Old\nHeader set O \"0\"\n# END Old\n";
+		$this->put( $this->backup_path(), $old );
+
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function is_complete_tmp_file( $tmp, $data ) {
+				return false; // e.g. a buffered write lost on flush.
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( 'Could not refresh the backup; .htaccess was not changed.', $updater->get_last_error() );
+		$this->assertSame( $old, $this->get( $this->backup_path() ) );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+		$this->assertSame( array(), glob( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-backup.tmp-*' ) );
+	}
 }
