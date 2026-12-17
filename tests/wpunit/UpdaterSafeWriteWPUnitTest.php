@@ -411,6 +411,9 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		// The child first reports whether a non-blocking lock would block, then does a normal LOCK_EX write.
 		$child   = '$f = fopen( $argv[1], "r" ); echo ( ! flock( $f, LOCK_SH | LOCK_NB, $wb ) && $wb ) ? "blocked" : "free", "\n"; fclose( $f ); file_put_contents( $argv[1], $argv[2], LOCK_EX );';
 		$on_read = function ( $fp, $raw ) use ( &$process, &$probe, &$seen_while, $path, $theirs, $child ) {
+			if ( null !== $process ) {
+				return $raw; // Only on the first locked read.
+			}
 			$cmd = escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $child ) . ' ' . escapeshellarg( $path ) . ' ' . escapeshellarg( $theirs );
 			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.system_calls_proc_open -- spawns a second PHP process to test cross-process locking.
 			$process = proc_open( $cmd, array( 1 => array( 'pipe', 'w' ) ), $pipes );
@@ -1021,6 +1024,11 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 				return $this->test_path;
 			}
 			protected function put_handle( $fp, $data ) {
+				// Every write stops part-way (e.g. disk full).
+				rewind( $fp );
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
+				fwrite( $fp, substr( $data, 0, 10 ) );
+				ftruncate( $fp, 10 );
 				return false;
 			}
 		};
@@ -1028,6 +1036,8 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 
 		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
 		$this->assertStringContainsString( 'could not be put back', $updater->get_last_error() );
+		// The pending-write note stays, so the next run can recover.
+		$this->assertFileExists( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
 	}
 
 	/**
@@ -1064,5 +1074,61 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
 		$this->assertStringStartsWith( 'The post-write health check failed and the rollback could not be written', $updater->get_last_error() );
 		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
+	}
+
+	/**
+	 * After an interrupted write left a valid-looking partial file, the next run
+	 * puts the previous contents back before building on the file or backing it up.
+	 *
+	 * @return void
+	 */
+	public function test_an_interrupted_write_is_recovered_before_the_backup_is_refreshed() {
+		$extra   = "# BEGIN X\nHeader set X \"1\"\n# END X\n# BEGIN Y\nHeader set Y \"1\"\n# END Y\n";
+		$to      = self::GOOD . $extra;
+		$partial = self::GOOD . "# BEGIN X\nHeader set X \"1\"\n# END X\n";
+		$updater = $this->updater();
+
+		// State left by a process killed mid-write: the note, the backup of the
+		// previous contents, and a live file that stops at a block boundary.
+		$this->assertTrue( $updater->call( 'write_journal', $this->path, self::GOOD, $to ) );
+		$this->put( $this->backup_path(), self::GOOD );
+		$this->put( $this->path, $partial );
+
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+
+		$after = $this->get( $this->path );
+		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
+		$this->assertStringStartsWith( self::GOOD, $after );
+		$this->assertStringNotContainsString( '# BEGIN X', $after );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $after );
+		$this->assertFileDoesNotExist( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
+	}
+
+	/**
+	 * A stale note does not undo a file another writer replaced since.
+	 *
+	 * @return void
+	 */
+	public function test_a_stale_pending_note_keeps_another_writers_file() {
+		$theirs  = self::GOOD . "# BEGIN Theirs\nHeader set Z \"3\"\n# END Theirs\n";
+		$updater = $this->updater();
+
+		$this->assertTrue( $updater->call( 'write_journal', $this->path, "# BEGIN Old\n# END Old\n", "# BEGIN New\n# END New\n" ) );
+		$this->put( $this->path, $theirs );
+
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringStartsWith( $theirs, $this->get( $this->path ) );
+		$this->assertSame( $theirs, $this->get( $this->backup_path() ) );
+		$this->assertFileDoesNotExist( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
+	}
+
+	/**
+	 * A normal write leaves no pending-write note behind.
+	 *
+	 * @return void
+	 */
+	public function test_a_completed_write_leaves_no_pending_note() {
+		$this->assertTrue( $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertFileDoesNotExist( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
 	}
 }

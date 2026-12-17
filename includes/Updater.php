@@ -143,6 +143,16 @@ class Updater {
 			$this->last_error = 'Could not read .htaccess in full; not writing.';
 			return false;
 		}
+
+		// If an earlier in-place write was interrupted (process killed, or the
+		// write and its put-back both failed), put the pre-write contents back
+		// first, so a valid-looking partial file is never built on or backed up.
+		$current_raw = $this->recover_interrupted_write( $fp, $path, $current_raw );
+		if ( false === $current_raw ) {
+			$this->release_lock( $fp );
+			return false;
+		}
+
 		if ( ! $this->is_safe_base( $path, $current_raw ) ) {
 			$this->release_lock( $fp );
 			$this->last_error = 'The current .htaccess fails validation; not building on it.';
@@ -161,9 +171,9 @@ class Updater {
 			return false;
 		}
 
-		// write_handle() sets last_error itself, saying whether the previous
-		// contents could be put back.
-		$written = $this->write_handle( $fp, $final, $current_raw );
+		// replace_locked_contents() sets last_error itself, saying whether the
+		// previous contents could be put back.
+		$written = $this->replace_locked_contents( $fp, $path, $current_raw, $final );
 		$this->release_lock( $fp );
 		if ( ! $written ) {
 			return false;
@@ -818,6 +828,184 @@ class Updater {
 	}
 
 	/**
+	 * Replace a locked file's contents in place, recording the write first.
+	 *
+	 * A small pending-write note (.htaccess.nfd-pending, holding the before and
+	 * after contents) is written before the in-place write and removed once the
+	 * file holds either of them again. If the process dies mid-write, the next
+	 * locked access sees the note and recovers (recover_interrupted_write()).
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param resource $fp       Locked handle.
+	 * @param string   $path     File path.
+	 * @param string   $previous Current (pre-write) contents.
+	 * @param string   $data     New contents.
+	 * @return bool True when the new contents were written in full.
+	 */
+	protected function replace_locked_contents( $fp, $path, $previous, $data ) {
+		if ( ! $this->write_journal( $path, (string) $previous, (string) $data ) ) {
+			$this->last_error = 'Could not record the pending write; .htaccess was not changed.';
+			return false;
+		}
+		$ok = $this->write_handle( $fp, $data, $previous );
+
+		// Clear the note once the file is in a known state (new or previous contents).
+		$now = $this->read_handle( $fp );
+		if ( is_string( $now ) && ( (string) $data === $now || (string) $previous === $now ) ) {
+			$this->clear_journal( $path );
+		}
+		return $ok;
+	}
+
+	/**
+	 * Undo an interrupted in-place write found under the lock.
+	 *
+	 * With a pending-write note present:
+	 *  - the file holds the new or the previous contents: the write finished (or
+	 *    never started); the note is cleared;
+	 *  - the file is a mix of the two (new contents written over the previous
+	 *    ones up to some point, or the reverse): the previous contents are put
+	 *    back;
+	 *  - anything else: another writer has replaced the file since; theirs stands.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param resource $fp      Locked handle.
+	 * @param string   $path    File path.
+	 * @param string   $current Contents read under the lock.
+	 * @return string|false Contents to continue with, or false if recovery failed.
+	 */
+	protected function recover_interrupted_write( $fp, $path, $current ) {
+		$journal = $this->read_journal( $path );
+		if ( null === $journal ) {
+			return $current;
+		}
+		list( $from, $to ) = $journal;
+
+		if ( $current !== $from && $current !== $to
+			&& ( $this->is_overwrite_mix( $current, $from, $to ) || $this->is_overwrite_mix( $current, $to, $from ) ) ) {
+			if ( ! $this->put_handle( $fp, $from ) ) {
+				$this->last_error = 'An earlier write to .htaccess was interrupted and its previous contents could not be put back; restore it from .htaccess.nfd-backup.';
+				return false;
+			}
+			$current = $from;
+		}
+
+		$this->clear_journal( $path );
+		return $current;
+	}
+
+	/**
+	 * Whether $text is $over written from offset 0 over $under and stopped part-way.
+	 *
+	 * That is, $text === substr( $over, 0, $k ) . substr( $under, $k ) for some $k
+	 * (including the state where the write finished but the truncate didn't).
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $text  File contents.
+	 * @param string $under Contents before the write.
+	 * @param string $over  Contents being written.
+	 * @return bool
+	 */
+	protected function is_overwrite_mix( $text, $under, $over ) {
+		$text_len  = strlen( $text );
+		$under_len = strlen( $under );
+		$over_len  = strlen( $over );
+		$max_k     = min( $over_len, $text_len );
+		for ( $k = 0; $k <= $max_k; $k++ ) {
+			if ( $k > 0 && $text[ $k - 1 ] !== $over[ $k - 1 ] ) {
+				return false;
+			}
+			if ( max( $k, $under_len ) !== $text_len ) {
+				continue;
+			}
+			if ( $k >= $text_len || substr( $text, $k ) === substr( $under, $k ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Path of the pending-write note for a file.
+	 *
+	 * Like the backup, it starts with ".ht", which Apache refuses to serve by default.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $path File path.
+	 * @return string
+	 */
+	protected function get_journal_path( $path ) {
+		return rtrim( dirname( (string) $path ), "/\\ \t\n\r\0\x0B" ) . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending';
+	}
+
+	/**
+	 * Record a pending in-place write (before and after contents), atomically.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $path File path.
+	 * @param string $from Contents before the write.
+	 * @param string $to   Contents being written.
+	 * @return bool
+	 */
+	protected function write_journal( $path, $from, $to ) {
+		$note = wp_json_encode(
+			array(
+				'from' => base64_encode( $from ), // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- binary-safe storage of file contents.
+				'to'   => base64_encode( $to ), // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- binary-safe storage of file contents.
+			)
+		);
+		return is_string( $note ) && $this->write_file_atomic( $this->get_journal_path( $path ), $note );
+	}
+
+	/**
+	 * Read a pending-write note.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $path File path.
+	 * @return array{0:string,1:string}|null [ from, to ], or null when there is none (or it is unreadable).
+	 */
+	protected function read_journal( $path ) {
+		$journal = $this->get_journal_path( $path );
+		if ( ! is_readable( $journal ) ) {
+			return null;
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- small local file next to .htaccess.
+		$data = json_decode( (string) file_get_contents( $journal ), true );
+		if ( ! is_array( $data ) || ! isset( $data['from'], $data['to'] ) ) {
+			$this->clear_journal( $path );
+			return null;
+		}
+		$from = base64_decode( (string) $data['from'], true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- see write_journal().
+		$to   = base64_decode( (string) $data['to'], true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- see write_journal().
+		if ( false === $from || false === $to ) {
+			$this->clear_journal( $path );
+			return null;
+		}
+		return array( $from, $to );
+	}
+
+	/**
+	 * Remove a pending-write note.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $path File path.
+	 * @return void
+	 */
+	protected function clear_journal( $path ) {
+		$journal = $this->get_journal_path( $path );
+		if ( file_exists( $journal ) ) {
+			wp_delete_file( $journal );
+		}
+	}
+
+	/**
 	 * Replace the contents of a locked file in place.
 	 *
 	 * If the write fails part-way, the previous contents are written back.
@@ -892,11 +1080,16 @@ class Updater {
 			$this->last_error = 'Could not read .htaccess in full; not writing.';
 			return false;
 		}
+		$current = $this->recover_interrupted_write( $fp, $path, $current );
+		if ( false === $current ) {
+			$this->release_lock( $fp );
+			return false;
+		}
 		if ( null !== $guard && ! call_user_func( $guard, $current ) ) {
 			$this->release_lock( $fp );
 			return false;
 		}
-		$ok = $this->write_handle( $fp, $data, $current );
+		$ok = $this->replace_locked_contents( $fp, $path, $current, $data );
 		$this->release_lock( $fp );
 		return $ok;
 	}
