@@ -41,6 +41,13 @@ class Updater {
 	private $text_validator = null;
 
 	/**
+	 * Why the last apply_managed_block() call didn't write ('' when it did or had nothing to do).
+	 *
+	 * @var string
+	 */
+	protected $last_error = '';
+
+	/**
 	 * Updater constructor.
 	 *
 	 * @since 1.0.0
@@ -74,8 +81,11 @@ class Updater {
 	 * @return bool True on success, false on failure or no-op when unchanged.
 	 */
 	public function apply_managed_block( $body, $host, $version, $legacy_labels = array() ) {
+		$this->last_error = '';
+
 		$path = $this->get_htaccess_path();
 		if ( '' === $path ) {
+			$this->last_error = 'Could not resolve the .htaccess path.';
 			return false;
 		}
 
@@ -83,6 +93,7 @@ class Updater {
 
 		// If the .htaccess file is missing, do nothing.
 		if ( false === file_exists( $path ) ) {
+			$this->last_error = '.htaccess does not exist.';
 			return false;
 		}
 
@@ -96,7 +107,7 @@ class Updater {
 		// exclusive lock is held below: a callback that touched .htaccess would
 		// otherwise wait on our own lock.
 		$patches = $this->collect_fragment_patches( $fragments, $context );
-		$this->text_validator()->preload_known_block_formats();
+		$this->text_validator()->preload_filters();
 
 		// One lock budget for the whole call (preview read + exclusive lock),
 		// so a contended file costs at most $lock_timeout seconds in total.
@@ -127,8 +138,14 @@ class Updater {
 		// Never build on a broken read or a broken file: writing it back would
 		// make a truncation permanent (and copy it into the backup). A short read
 		// can end on a valid boundary, so its length is checked against the file size.
-		if ( ! $this->is_complete_read( $fp, $current_raw ) || ! $this->is_safe_base( $path, $current_raw ) ) {
+		if ( ! $this->is_complete_read( $fp, $current_raw ) ) {
 			$this->release_lock( $fp );
+			$this->last_error = 'Could not read .htaccess in full; not writing.';
+			return false;
+		}
+		if ( ! $this->is_safe_base( $path, $current_raw ) ) {
+			$this->release_lock( $fp );
+			$this->last_error = 'The current .htaccess fails validation; not building on it.';
 			return false;
 		}
 
@@ -143,6 +160,7 @@ class Updater {
 		$this->release_lock( $fp );
 
 		if ( ! $written ) {
+			$this->last_error = 'Writing .htaccess or its backup failed; the file was left as it was.';
 			return false;
 		}
 
@@ -159,6 +177,7 @@ class Updater {
 					return $current === $final;
 				}
 			);
+			$this->last_error = 'The post-write health check failed; rolled back to the previous contents.';
 			return false;
 		}
 
@@ -579,6 +598,8 @@ class Updater {
 	 *
 	 * @since 1.0.0
 	 * @since 1.1.1 Validates the backup; with $expected, restores only if the file still holds it.
+	 *              No longer used by apply_managed_block(), which rolls back to its in-memory
+	 *              pre-write snapshot; kept for subclasses and callers.
 	 *
 	 * @param string      $path     Htaccess file path.
 	 * @param string|null $expected Restore only if the file currently holds exactly this (what we wrote).
@@ -678,17 +699,23 @@ class Updater {
 	protected function open_locked( $path, $deadline = null ) {
 		$path = (string) $path;
 		if ( '' === $path || ! $this->is_path_writable( $path ) ) {
+			$this->last_error = '.htaccess is not writable (read-only?); left as it is.';
 			return false;
 		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 		$fp = fopen( $path, 'c+' );
 		if ( false === $fp ) {
+			$this->last_error = 'Could not open .htaccess for writing.';
 			return false;
 		}
 		// Fail closed: if the lock times out, or the filesystem can't lock at all,
 		// don't write. Without the lock a concurrent writer's change could be lost
 		// or a valid-looking partial file built on, and validation can't catch both.
-		if ( true !== $this->acquire_lock( $fp, LOCK_EX, $deadline ) ) {
+		$locked = $this->acquire_lock( $fp, LOCK_EX, $deadline );
+		if ( true !== $locked ) {
+			$this->last_error = ( null === $locked )
+				? 'The filesystem does not support file locking; not writing without a lock.'
+				: 'Timed out waiting for the .htaccess lock (another process held it); will retry on the next run.';
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			return false;
@@ -905,6 +932,17 @@ class Updater {
 	}
 
 	/**
+	 * Why the last apply_managed_block() call didn't write, for the CLI and logs.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @return string Empty when the last call wrote or had nothing to change.
+	 */
+	public function get_last_error() {
+		return (string) $this->last_error;
+	}
+
+	/**
 	 * Read a whole file under a shared lock, or '' if it can't be read completely.
 	 *
 	 * For callers outside the Updater (e.g. the Scanner reading the backup before
@@ -977,7 +1015,8 @@ class Updater {
 			return false;
 		}
 		$bytes = fwrite( $fp, (string) $data );
-		if ( false === $bytes ) {
+		// A short write (e.g. a full disk) would leave a truncated backup.
+		if ( strlen( (string) $data ) !== $bytes ) {
 			fclose( $fp );
 			wp_delete_file( $tmp );
 			return false;

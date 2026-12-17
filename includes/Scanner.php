@@ -309,6 +309,17 @@ class Scanner {
 	}
 
 	/**
+	 * Why the last write through the Updater was refused ('' if it wasn't).
+	 *
+	 * @since 1.1.1
+	 *
+	 * @return string
+	 */
+	public function get_last_write_error() {
+		return (string) $this->updater->get_last_error();
+	}
+
+	/**
 	 * Restore the latest .htaccess backup (ENTIRE FILE) with verification and NFD self-heal.
 	 *
 	 * Steps:

@@ -222,7 +222,9 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->put( $this->path, $truncated );
 		$this->put( $this->backup_path(), self::GOOD );
 
-		$this->assertFalse( $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$updater = $this->updater();
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( 'The current .htaccess fails validation; not building on it.', $updater->get_last_error() );
 		$this->assertSame( $truncated, $this->get( $this->path ) );
 		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
 	}
@@ -301,7 +303,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	 *
 	 * @return void
 	 */
-	public function test_rollback_refuses_a_truncated_backup() {
+	public function test_restore_backup_refuses_a_truncated_backup() {
 		$this->put( $this->backup_path(), substr( self::GOOD, 0, 60 ) );
 		$before = $this->get( $this->path );
 
@@ -314,7 +316,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	 *
 	 * @return void
 	 */
-	public function test_rollback_restores_a_valid_backup_in_place() {
+	public function test_restore_backup_restores_a_valid_backup_in_place() {
 		chmod( $this->path, 0640 );
 		$this->put( $this->path, "# BEGIN Other\nHeader set Y \"2\"\n# END Other\n" );
 		$this->put( $this->backup_path(), self::GOOD );
@@ -892,9 +894,16 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			return $formats;
 		};
 
+		$marker_filter = function ( $marker ) use ( $probe ) {
+			call_user_func( $probe );
+			return $marker;
+		};
+
 		Api::registry()->register( $fragment );
 		add_filter( 'nfd_htaccess_known_block_formats', $formats_filter );
+		add_filter( 'nfd_htaccess_marker_label', $marker_filter );
 		$result = $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+		remove_filter( 'nfd_htaccess_marker_label', $marker_filter );
 		remove_filter( 'nfd_htaccess_known_block_formats', $formats_filter );
 		Api::registry()->unregister( 'test-lock-probe' );
 

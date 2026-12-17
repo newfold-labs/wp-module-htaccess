@@ -91,9 +91,9 @@ class Cron {
 			$scanner->remediate( $context, $fragments, $this->version );
 		}
 
-		// 3) If the file is clearly broken, attempt a verified restore from latest backup.
-		$needs_restore = ( empty( $diag['file_valid'] ) ) || ( isset( $diag['http_status'] ) && $diag['http_status'] >= 500 && $diag['http_status'] < 600 );
-		if ( $needs_restore ) {
+		// 3) If the file fails validation, let the Scanner decide on a verified
+		// restore (it also requires a 5xx and never replaces a valid file).
+		if ( empty( $diag['file_valid'] ) ) {
 			$scanner->restore_latest_backup_verified( $context, $fragments, $this->version );
 		}
 	}

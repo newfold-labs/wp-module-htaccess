@@ -51,6 +51,13 @@ class Validator {
 	private $preloaded_formats = null;
 
 	/**
+	 * Marker label resolved by preload_filters(), or null.
+	 *
+	 * @var string|null
+	 */
+	private $preloaded_marker = null;
+
+	/**
 	 * Known third-party block formats, allowing a WP filter to add more.
 	 *
 	 * A filter returning an empty array turns the list off; a non-array
@@ -93,18 +100,28 @@ class Validator {
 	}
 
 	/**
-	 * Resolve the known block formats (running the filter) once, up front.
+	 * Run the validator's filters (known block formats, marker label) once, up front.
 	 *
-	 * Later validations on this instance reuse the result, so a caller that
+	 * Later validations on this instance reuse the results, so a caller that
 	 * validates while holding a file lock doesn't run plugin filter code then.
 	 *
 	 * @since 1.1.1
 	 *
 	 * @return void
 	 */
-	public function preload_known_block_formats() {
+	public function preload_filters() {
 		$this->preloaded_formats = null;
 		$this->preloaded_formats = $this->known_block_formats();
+		$this->preloaded_marker  = Config::marker();
+	}
+
+	/**
+	 * Marker label: the preloaded one, or Config::marker().
+	 *
+	 * @return string
+	 */
+	private function marker() {
+		return null !== $this->preloaded_marker ? $this->preloaded_marker : Config::marker();
 	}
 
 	/**
@@ -384,7 +401,7 @@ class Validator {
 		&& method_exists( __NAMESPACE__ . '\Text', 'extract_from_markers_text' )
 		) {
 			// If we have a full file, this returns the text inside "# BEGIN <marker>" ... "# END <marker>"
-			$inside = Text::extract_from_markers_text( $text, Config::marker() );
+			$inside = Text::extract_from_markers_text( $text, $this->marker() );
 		}
 
 		if ( '' === $inside ) {

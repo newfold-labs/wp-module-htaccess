@@ -267,7 +267,7 @@ class CLI {
 		if ( $ok ) {
 			WP_CLI::success( 'Applied NFD block successfully (or no-op if unchanged).' );
 		} else {
-			WP_CLI::error( 'Failed to apply NFD block.' );
+			WP_CLI::error( 'Failed to apply NFD block.' . $this->last_write_error() );
 		}
 	}
 
@@ -298,7 +298,7 @@ class CLI {
 			if ( $ok ) {
 				WP_CLI::success( 'Remediation applied.' );
 			} else {
-				WP_CLI::error( 'Remediation failed.' );
+				WP_CLI::error( 'Remediation failed.' . $this->last_write_error() );
 			}
 		} else {
 			WP_CLI::success( 'No remediation needed.' );
@@ -517,5 +517,15 @@ class CLI {
 		if ( ! empty( $assoc_args['strict'] ) && ! $ok ) {
 			WP_CLI::halt( 1 );
 		}
+	}
+
+	/**
+	 * " Reason: ..." for the last refused write, or '' when there is none.
+	 *
+	 * @return string
+	 */
+	private function last_write_error() {
+		$reason = $this->scanner->get_last_write_error();
+		return '' !== $reason ? ' Reason: ' . $reason : '';
 	}
 }

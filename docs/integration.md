@@ -36,6 +36,7 @@ The module only writes `.htaccess` when it is safe to:
 - Rollback after a failed health check puts back the exact pre-write contents it held in memory (even an empty file), not the shared backup file, which another request may have replaced. It only does so if the file still holds what this module just wrote, so a change another writer made in the meantime is kept.
 - The daily scan restores the backup only when the file fails validation **and** the site is returning HTTP 5xx. A failed request to the site itself (blocked, SSL error) is not enough. Under the lock it restores only if the file still holds exactly the contents it checked, so any later change by another writer is kept. A flagged file on a working site is left alone, so a validator false positive can't roll a working file back to an older backup; the skipped restore is reported in the result (and shown by `wp newfold htaccess restore`, where `--force` restores an invalid file anyway).
 - It leaves a read-only `.htaccess` (for example `chmod 444`) alone.
+- When it refuses to write, the reason is kept (`Updater::get_last_error()`) and `wp newfold htaccess apply` / `remediate` print it.
 
 ### Manual recovery
 
@@ -59,4 +60,4 @@ add_filter( 'newfold/htaccess/filter/managerEnabled', '__return_false' );
 
 Both skip booting the manager: no admin, shutdown or cron writes and no deactivation clean-up. Set the constant in `wp-config.php`, or add the filter from a plugin or mu-plugin. Don't add it from a theme, because themes load after the module has booted. Setting `wp-module-htaccess` to `false` in the `newfold_active_modules` option has the same effect.
 
-An `nfd_htaccess_daily_scan` event that was already scheduled stays in the cron list while the module is off, but nothing handles it, so it does nothing. Other modules can keep calling `Api::register()` while it's off; their fragments are kept in the `early_fragments` site option, one entry per fragment ID, so it doesn't grow, and they're applied if the module is switched back on.
+An `nfd_htaccess_daily_scan` event that was already scheduled stays in the cron list while the module is off, but nothing handles it, so it does nothing. Other modules can keep calling `Api::register()` while it's off; their fragments are kept in the `early_fragments` site option, one entry per fragment ID kept in place, so it doesn't grow and isn't rewritten when nothing changed, and they're applied if the module is switched back on.
