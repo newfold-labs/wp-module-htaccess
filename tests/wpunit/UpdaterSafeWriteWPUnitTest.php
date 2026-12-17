@@ -734,7 +734,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$result = $this->scanner( null, 200 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
 
 		$this->assertFalse( $result['restored'] );
-		$this->assertContains( 'File fails validation but the site returned HTTP 200, not a 5xx; left as is, not restored.', $result['full_file_issues'] );
+		$this->assertContains( 'File fails validation but the site returned HTTP 200, not a 5xx; left as is, not restored (use --force to restore anyway).', $result['full_file_issues'] );
 		$this->assertSame( $flagged, $this->get( $this->path ) );
 	}
 
@@ -764,6 +764,38 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->put( $this->backup_path(), self::GOOD );
 
 		$result = $this->scanner( null, 0 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+
+		$this->assertFalse( $result['restored'] );
+		$this->assertSame( $flagged, $this->get( $this->path ) );
+	}
+
+	/**
+	 * The CLI --force override restores a flagged file on a site that still loads.
+	 *
+	 * @return void
+	 */
+	public function test_forced_restore_restores_a_flagged_file_on_a_working_site() {
+		$flagged = self::GOOD . "# BEGIN custom redirects\nRedirect 301 /a /b\n";
+		$this->put( $this->path, $flagged );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		$result = $this->scanner( null, 200 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+
+		$this->assertTrue( $result['restored'] );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * Even forced, an invalid backup is never restored.
+	 *
+	 * @return void
+	 */
+	public function test_forced_restore_still_refuses_a_truncated_backup() {
+		$flagged = self::GOOD . "# BEGIN custom redirects\nRedirect 301 /a /b\n";
+		$this->put( $this->path, $flagged );
+		$this->put( $this->backup_path(), substr( self::GOOD, 0, 60 ) );
+
+		$result = $this->scanner( null, 0 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
 
 		$this->assertFalse( $result['restored'] );
 		$this->assertSame( $flagged, $this->get( $this->path ) );

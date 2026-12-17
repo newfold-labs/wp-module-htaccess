@@ -312,7 +312,8 @@ class Scanner {
 	 * Restore the latest .htaccess backup (ENTIRE FILE) with verification and NFD self-heal.
 	 *
 	 * Steps:
-	 *  - Pre-check: whole-file validation + loopback HTTP HEAD; only restore if broken.
+	 *  - Pre-check: whole-file validation + loopback HTTP HEAD; restore only if the file
+	 *    fails validation and the site returns a 5xx (either one with $force).
 	 *  - Restore latest backup over .htaccess.
 	 *  - Validate the restored full file.
 	 *  - Re-scan the NFD block and remediate it if needed.
@@ -322,6 +323,9 @@ class Scanner {
 	 * @param Context    $context   Context snapshot.
 	 * @param Fragment[] $fragments Enabled NFD fragments used to recompose our block.
 	 * @param string     $version   Module version string for the NFD header.
+	 * @param bool       $force     Operator override (CLI --force): restore when the file fails
+	 *                              validation or the site returns a 5xx, without requiring both.
+	 *                              Backup validation, the lock and the unchanged-file check still apply.
 	 * @return array {
 	 *   @type bool     restored           True if a backup was restored.
 	 *   @type string   restored_backup    Filename of the backup restored (if any).
@@ -332,7 +336,7 @@ class Scanner {
 	 *   @type array    precheck           Diagnose() result prior to restore attempt.
 	 * }
 	 */
-	public function restore_latest_backup_verified( $context, $fragments, $version ) {
+	public function restore_latest_backup_verified( $context, $fragments, $version, $force = false ) {
 		$result = array(
 			'restored'         => false,
 			'restored_backup'  => '',
@@ -353,7 +357,9 @@ class Scanner {
 		// A failed loopback (status 0: blocked request, SSL error, no home URL)
 		// says nothing about the file, so it never triggers a restore.
 		$bad_http      = isset( $pre['http_status'] ) && $pre['http_status'] >= 500 && $pre['http_status'] < 600;
-		$needs_restore = empty( $pre['file_valid'] ) && $bad_http;
+		$needs_restore = $force
+			? ( empty( $pre['file_valid'] ) || $bad_http )
+			: ( empty( $pre['file_valid'] ) && $bad_http );
 
 		$path = $this->get_htaccess_path();
 		if ( '' === $path ) {
@@ -375,7 +381,7 @@ class Scanner {
 			if ( empty( $pre['file_valid'] ) ) {
 				// Make the skipped restore visible (CLI prints these as warnings).
 				$result['full_file_issues'][] = sprintf(
-					'File fails validation but the site returned HTTP %d, not a 5xx; left as is, not restored.',
+					'File fails validation but the site returned HTTP %d, not a 5xx; left as is, not restored (use --force to restore anyway).',
 					(int) ( $pre['http_status'] ?? 0 )
 				);
 			}

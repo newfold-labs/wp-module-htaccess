@@ -313,12 +313,17 @@ class CLI {
 	 * [--version=<version>]
 	 * : Version string written to the managed header on re-apply. Default: 1.0.0
 	 *
+	 * [--force]
+	 * : Restore when the file fails validation even if the site does not return a 5xx
+	 * (by default both are required). The backup is still validated first.
+	 *
 	 * ## EXAMPLES
 	 *
 	 *     $ wp newfold htaccess restore --version=1.0.0
+	 *     $ wp newfold htaccess restore --force
 	 *
 	 * @param array $args       Positional arguments. Unused.
-	 * @param array $assoc_args Associative arguments. May contain 'version'.
+	 * @param array $assoc_args Associative arguments. May contain 'version' and 'force'.
 	 * @return void
 	 */
 	public function restore( $args, $assoc_args ) {
@@ -327,7 +332,8 @@ class CLI {
 		$context   = $this->ctx();
 		$fragments = $this->get_enabled_fragments( $context );
 
-		$report = (array) $this->scanner->restore_latest_backup_verified( $context, $fragments, $version );
+		$force  = ! empty( $assoc_args['force'] );
+		$report = (array) $this->scanner->restore_latest_backup_verified( $context, $fragments, $version, $force );
 
 		$rows = array(
 			array(
