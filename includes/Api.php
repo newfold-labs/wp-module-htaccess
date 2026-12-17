@@ -273,15 +273,21 @@ class Api {
 			$fragments = array();
 		}
 
-		$id      = method_exists( $fragment, 'id' ) ? (string) $fragment->id() : '';
-		$stashed = array();
-		foreach ( $fragments as $existing ) {
+		// Replace an entry with the same ID in place (keeping the order, so an
+		// unchanged stash stays identical), or append a new one.
+		$id       = method_exists( $fragment, 'id' ) ? (string) $fragment->id() : '';
+		$stashed  = array_values( $fragments );
+		$replaced = false;
+		foreach ( $stashed as $i => $existing ) {
 			if ( '' !== $id && $existing instanceof Fragment && method_exists( $existing, 'id' ) && (string) $existing->id() === $id ) {
-				continue;
+				$stashed[ $i ] = $fragment;
+				$replaced      = true;
+				break;
 			}
-			$stashed[] = $existing;
 		}
-		$stashed[] = $fragment;
+		if ( ! $replaced ) {
+			$stashed[] = $fragment;
+		}
 
 		update_site_option( $option_key, $stashed );
 	}

@@ -98,6 +98,32 @@ class ApiWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase {
 	}
 
 	/**
+	 * Re-registering the same fragments in the same order doesn't rewrite the stash.
+	 *
+	 * @return void
+	 */
+	public function test_early_stash_is_not_rewritten_when_unchanged() {
+		Api::register( new ApiTestFragment( 'test-a', 'Header set A "1"' ) );
+		Api::register( new ApiTestFragment( 'test-b', 'Header set B "1"' ) );
+
+		$writes = 0;
+		$count  = function () use ( &$writes ) {
+			++$writes;
+		};
+		$option = Options::get_option_name( 'early_fragments' );
+		add_action( 'update_option_' . $option, $count );
+		add_action( 'update_site_option_' . $option, $count );
+
+		Api::register( new ApiTestFragment( 'test-a', 'Header set A "1"' ) );
+		Api::register( new ApiTestFragment( 'test-b', 'Header set B "1"' ) );
+
+		remove_action( 'update_option_' . $option, $count );
+		remove_action( 'update_site_option_' . $option, $count );
+
+		$this->assertSame( 0, $writes );
+	}
+
+	/**
 	 * Without a manager, repeated queue_apply() calls keep the first marker.
 	 *
 	 * @return void
