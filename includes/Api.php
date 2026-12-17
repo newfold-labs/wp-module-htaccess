@@ -171,6 +171,7 @@ class Api {
 		// Fallback if manager has not been injected yet (early calls). Keep an
 		// existing marker rather than rewrite it on every call: with the module
 		// switched off nothing consumes it, and consumers call this per request.
+		// The first reason and timestamp win until the marker expires.
 		$key = Options::get_option_name( 'needs_update' );
 		if ( false !== get_site_transient( $key ) ) {
 			return;

@@ -1077,29 +1077,39 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	}
 
 	/**
-	 * After an interrupted write left a valid-looking partial file, the next run
-	 * does not copy that file into the backup: the last good backup survives.
+	 * After an interrupted write left a valid-looking partial file, the module
+	 * neither builds on it nor backs it up, on any later run, until the file is
+	 * resolved (here: put back from the backup by hand).
 	 *
 	 * @return void
 	 */
-	public function test_an_interrupted_write_never_replaces_the_backup() {
+	public function test_an_interrupted_write_is_quarantined_until_resolved() {
+		$note    = $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending';
 		$extra   = "# BEGIN X\nHeader set X \"1\"\n# END X\n# BEGIN Y\nHeader set Y \"1\"\n# END Y\n";
-		$to      = self::GOOD . $extra;
 		$partial = self::GOOD . "# BEGIN X\nHeader set X \"1\"\n# END X\n";
 
 		// State left by a process killed mid-write: the note (hash of what was
 		// being written), the backup of the previous contents, and a live file
 		// that stops at a block boundary.
-		$this->put( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending', hash( 'sha256', $to ) );
+		$this->put( $note, hash( 'sha256', self::GOOD . $extra ) );
 		$this->put( $this->backup_path(), self::GOOD );
 		$this->put( $this->path, $partial );
 
-		$this->assertTrue( $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$updater = $this->updater();
+		for ( $run = 0; $run < 2; $run++ ) {
+			$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+			$this->assertStringContainsString( 'may not have finished', $updater->get_last_error() );
+			$this->assertSame( $partial, $this->get( $this->path ) );
+			$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
+			$this->assertFileExists( $note );
+		}
 
-		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
+		// Put back from the backup: the module carries on and the note is cleared.
+		$this->put( $this->path, self::GOOD );
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
 		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
-		// This write finished, so its note is gone and later runs refresh the backup again.
-		$this->assertFileDoesNotExist( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
+		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
+		$this->assertFileDoesNotExist( $note );
 	}
 
 	/**
@@ -1123,5 +1133,25 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	public function test_a_completed_write_leaves_no_pending_note() {
 		$this->assertTrue( $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
 		$this->assertFileDoesNotExist( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
+	}
+
+	/**
+	 * A refused write fires the writeRefused action with the reason.
+	 *
+	 * @return void
+	 */
+	public function test_a_refused_write_fires_the_write_refused_action() {
+		$this->put( $this->path, substr( self::GOOD, 0, 60 ) );
+		$reasons  = array();
+		$listener = function ( $reason ) use ( &$reasons ) {
+			$reasons[] = $reason;
+		};
+
+		add_action( 'newfold/htaccess/action/writeRefused', $listener );
+		$result = $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+		remove_action( 'newfold/htaccess/action/writeRefused', $listener );
+
+		$this->assertFalse( $result );
+		$this->assertSame( array( 'The current .htaccess fails validation; not building on it.' ), $reasons );
 	}
 }

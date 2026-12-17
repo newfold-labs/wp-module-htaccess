@@ -81,6 +81,29 @@ class Updater {
 	 * @return bool True on success, false on failure or no-op when unchanged.
 	 */
 	public function apply_managed_block( $body, $host, $version, $legacy_labels = array() ) {
+		$written = $this->apply_managed_block_unhooked( $body, $host, $version, $legacy_labels );
+
+		// Make refusals visible (logging, monitoring). Fired here, after every
+		// lock has been released, so listeners can't deadlock on .htaccess.
+		if ( ! $written && '' !== $this->last_error && function_exists( 'do_action' ) ) {
+			do_action( 'newfold/htaccess/action/writeRefused', $this->last_error );
+		}
+
+		return $written;
+	}
+
+	/**
+	 * The body of apply_managed_block(), without the refusal action.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $body          Concatenated NFD fragments.
+	 * @param string $host          Host label for header.
+	 * @param string $version       Module version string for header.
+	 * @param array  $legacy_labels Optional legacy labels to remove.
+	 * @return bool
+	 */
+	protected function apply_managed_block_unhooked( $body, $host, $version, $legacy_labels = array() ) {
 		$this->last_error = '';
 
 		$path = $this->get_htaccess_path();
@@ -116,7 +139,13 @@ class Updater {
 		// Cheap pre-check without the exclusive lock: most calls (e.g. the
 		// admin_init reconcile) change nothing and should not lock the file.
 		$preview = $this->read_file( $path, $deadline );
-		if ( '' !== $preview && $this->is_safe_base( $path, $preview ) ) {
+		if ( '' !== $preview ) {
+			// A complete read under the shared lock that fails validation: the
+			// locked path would refuse too, so don't take the exclusive lock.
+			if ( ! $this->is_safe_base( $path, $preview ) ) {
+				$this->last_error = 'The current .htaccess fails validation; not building on it.';
+				return false;
+			}
 			$planned = $this->plan_managed_block( $preview, $body, $host, $version, $legacy_labels, $patches );
 			if ( null === $planned ) {
 				return true;
@@ -144,6 +173,14 @@ class Updater {
 			return false;
 		}
 
+		// After an interrupted write the file could be a valid-looking partial
+		// one: don't build on it or back it up until that's resolved.
+		if ( ! $this->last_write_finished( $path, $current_raw ) ) {
+			$this->release_lock( $fp );
+			$this->last_error = 'An earlier write to .htaccess may not have finished (.htaccess.nfd-pending is present and does not match the file); not writing until the file is checked. If .htaccess is correct, delete .htaccess.nfd-pending; otherwise restore it from .htaccess.nfd-backup.';
+			return false;
+		}
+
 		if ( ! $this->is_safe_base( $path, $current_raw ) ) {
 			$this->release_lock( $fp );
 			$this->last_error = 'The current .htaccess fails validation; not building on it.';
@@ -156,11 +193,7 @@ class Updater {
 			return true;
 		}
 
-		// Refresh the backup only from a file this module's last write finished
-		// (or that it never touched): after an interrupted write the file could
-		// be a valid-looking partial one, and the last good backup must survive.
-		if ( $this->last_write_finished( $path, $current_raw )
-			&& ! $this->refresh_single_backup( $path, $current_raw, true ) ) {
+		if ( ! $this->refresh_single_backup( $path, $current_raw, true ) ) {
 			$this->release_lock( $fp );
 			$this->last_error = 'Could not refresh the backup; .htaccess was not changed.';
 			return false;
@@ -858,10 +891,11 @@ class Updater {
 	/**
 	 * Whether this module's last in-place write to $path is known to have finished.
 	 *
-	 * True when there is no pending-write note, or the file holds exactly what
-	 * the note says was being written. False means the last write may have been
-	 * interrupted (or another writer changed the file before it was confirmed):
-	 * the file is still validated before use, but it is not copied into the backup.
+	 * True (and the note is cleared) when there is no pending-write note, the
+	 * file holds exactly what the note says was being written, or the file was
+	 * put back to the backup's contents. False means the last write may have
+	 * been interrupted: the module then neither builds on the file nor backs it
+	 * up, and the note stays until the file is resolved.
 	 *
 	 * @since 1.1.1
 	 *
@@ -876,11 +910,16 @@ class Updater {
 		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- 64-byte local file next to .htaccess.
 		$expected = trim( (string) file_get_contents( $note ) );
-		if ( hash_equals( $expected, hash( 'sha256', (string) $current ) ) ) {
-			$this->delete_quietly( $note );
-			return true;
+		$finished = hash_equals( $expected, hash( 'sha256', (string) $current ) );
+		if ( ! $finished ) {
+			// Put back to the pre-write contents (e.g. a manual restore).
+			$backup   = $this->get_backup_path( $path );
+			$finished = is_readable( $backup ) && $this->read_file( $backup ) === (string) $current;
 		}
-		return false;
+		if ( $finished ) {
+			$this->delete_quietly( $note );
+		}
+		return $finished;
 	}
 
 	/**
@@ -1143,16 +1182,11 @@ class Updater {
 			chmod( $tmp, $mode & 0777 );
 		}
 
-		// Try POSIX atomic rename first.
+		// Atomic replace (the tmp file sits in the same directory, and PHP's
+		// rename() replaces an existing target on every platform). There is no
+		// copy-in-place fallback: a failed or short copy could damage the target.
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
 		if ( rename( $tmp, $path ) ) {
-			return true;
-		}
-
-		// Cross-FS fallback: copy then rename/delete.
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_copy
-		if ( copy( $tmp, $path ) ) {
-			$this->delete_quietly( $tmp );
 			return true;
 		}
 
