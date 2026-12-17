@@ -924,9 +924,21 @@ class Updater {
 
 		$ok = $this->write_handle( $fp, $data, $previous );
 
+		// Trust only what reads back: success means the file now holds exactly $data.
 		$now = $this->read_handle( $fp );
+		if ( $ok && (string) $data !== $now ) {
+			$ok               = false;
+			$this->last_error = 'Writing .htaccess reported success but the file does not hold the new contents; left the pending-write note in place.';
+		}
 		if ( is_string( $now ) && ( (string) $data === $now || (string) $previous === $now ) ) {
 			$this->delete_quietly( $note );
+		}
+
+		// flock() can't stop another process from renaming a new file over the
+		// path. If that happened during our write, our change isn't live: report it.
+		if ( $ok && ! $this->is_same_file( $fp, $path ) ) {
+			$ok               = false;
+			$this->last_error = '.htaccess was replaced by another writer during the write; their version is live and this change did not apply.';
 		}
 		return $ok;
 	}
@@ -1043,10 +1055,9 @@ class Updater {
 		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
 		$bytes = fwrite( $fp, $data );
-		if ( strlen( $data ) !== $bytes ) {
+		if ( strlen( $data ) !== $bytes || ! fflush( $fp ) ) {
 			return false;
 		}
-		fflush( $fp );
 		return ftruncate( $fp, strlen( $data ) ) && fflush( $fp );
 	}
 
@@ -1067,7 +1078,15 @@ class Updater {
 	 */
 	public function write_locked( $path, $data, $guard = null, $create = false ) {
 		$this->last_error = '';
-		$fp               = $this->open_locked( $path, null, $create );
+
+		// Don't create a missing file unless the guard would accept a missing
+		// (empty) file; it is checked again under the lock below.
+		clearstatcache( true, (string) $path );
+		if ( $create && ! file_exists( $path ) && null !== $guard && ! call_user_func( $guard, '' ) ) {
+			return false;
+		}
+
+		$fp = $this->open_locked( $path, null, $create );
 		if ( false === $fp ) {
 			return false;
 		}

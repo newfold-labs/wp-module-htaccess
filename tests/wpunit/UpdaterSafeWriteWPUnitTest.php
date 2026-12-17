@@ -1276,4 +1276,101 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertTrue( $result['restored'] );
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 	}
+
+	/**
+	 * A write whose read-back doesn't match is reported as a failure.
+	 *
+	 * @return void
+	 */
+	public function test_a_write_that_does_not_read_back_is_a_failure() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function put_handle( $fp, $data ) {
+				// Claims success but drops the last byte (e.g. a lost buffered write).
+				parent::put_handle( $fp, substr( $data, 0, -1 ) );
+				return true;
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( 'does not hold the new contents', $updater->get_last_error() );
+		$this->assertFileExists( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
+	}
+
+	/**
+	 * A rename over .htaccess during our write is detected and reported.
+	 *
+	 * @return void
+	 */
+	public function test_a_rename_during_the_write_is_reported() {
+		$theirs = self::GOOD . "# BEGIN Theirs\nHeader set Z \"3\"\n# END Theirs\n";
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path, $theirs ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+
+			/**
+			 * Replacement contents.
+			 *
+			 * @var string
+			 */
+			private $theirs;
+			public function __construct( $test_path, $theirs ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+				$this->theirs    = $theirs;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function write_handle( $fp, $data, $previous = null ) {
+				// Another writer renames a new file over the path mid-write.
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+				file_put_contents( $this->test_path . '.other', $this->theirs );
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
+				rename( $this->test_path . '.other', $this->test_path );
+				return parent::write_handle( $fp, $data, $previous );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( 'replaced by another writer during the write', $updater->get_last_error() );
+		$this->assertSame( $theirs, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A restore skipped because the file was deleted after diagnosis creates nothing.
+	 *
+	 * @return void
+	 */
+	public function test_a_skipped_restore_does_not_create_the_file() {
+		$flagged = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\n";
+		$this->put( $this->backup_path(), self::GOOD );
+		wp_delete_file( $this->path );
+
+		// diagnose() saw a flagged file; by the time we lock, it's gone.
+		$result = $this->scanner( $flagged, 500 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+
+		$this->assertFalse( $result['restored'] );
+		$this->assertFileDoesNotExist( $this->path );
+	}
 }
