@@ -759,16 +759,24 @@ class Updater {
 	 *
 	 * @param string     $path     File path.
 	 * @param float|null $deadline Optional microtime() by which the lock must be taken.
+	 * @param bool       $create   Create the file if it is missing; otherwise a missing file fails.
 	 * @return resource|false Locked handle, or false if the file is not writable or cannot be locked.
 	 */
-	protected function open_locked( $path, $deadline = null ) {
+	protected function open_locked( $path, $deadline = null, $create = false ) {
 		$path = (string) $path;
 		if ( '' === $path || ! $this->is_path_writable( $path ) ) {
 			$this->last_error = '.htaccess is not writable (read-only?); left as it is.';
 			return false;
 		}
+		clearstatcache( true, $path );
+		if ( ! $create && ! file_exists( $path ) ) {
+			$this->last_error = '.htaccess does not exist.';
+			return false;
+		}
+		// 'r+' unless creating on purpose: an update never recreates a file that
+		// disappeared meanwhile.
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
-		$fp = fopen( $path, 'c+' );
+		$fp = fopen( $path, $create ? 'c+' : 'r+' );
 		if ( false === $fp ) {
 			$this->last_error = 'Could not open .htaccess for writing.';
 			return false;
@@ -953,9 +961,10 @@ class Updater {
 		}
 		$finished = hash_equals( trim( $expected ), hash( 'sha256', (string) $current ) );
 		if ( ! $finished ) {
-			// Put back to the pre-write contents (e.g. a manual restore).
-			$backup   = $this->get_backup_path( $path );
-			$finished = is_readable( $backup ) && $this->read_file( $backup ) === (string) $current;
+			// Put back to the pre-write contents (e.g. a manual restore). The
+			// backup is never empty, so an empty read means it couldn't be read.
+			$backup   = $this->read_file( $this->get_backup_path( $path ) );
+			$finished = '' !== $backup && $backup === (string) $current;
 		}
 		if ( $finished ) {
 			$this->delete_quietly( $note );
@@ -1050,14 +1059,15 @@ class Updater {
 	 *
 	 * @since 1.1.1
 	 *
-	 * @param string        $path  File path.
-	 * @param string        $data  New contents.
-	 * @param callable|null $guard Optional fn( string $current ): bool. Return false to skip the write.
+	 * @param string        $path   File path.
+	 * @param string        $data   New contents.
+	 * @param callable|null $guard  Optional fn( string $current ): bool. Return false to skip the write.
+	 * @param bool          $create Create the file if it is missing (restoring a deleted .htaccess).
 	 * @return bool True when written.
 	 */
-	public function write_locked( $path, $data, $guard = null ) {
+	public function write_locked( $path, $data, $guard = null, $create = false ) {
 		$this->last_error = '';
-		$fp               = $this->open_locked( $path );
+		$fp               = $this->open_locked( $path, null, $create );
 		if ( false === $fp ) {
 			return false;
 		}

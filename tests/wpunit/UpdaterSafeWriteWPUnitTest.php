@@ -564,7 +564,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			protected function get_htaccess_path() {
 				return $this->test_path;
 			}
-			protected function open_locked( $path, $deadline = null ) {
+			protected function open_locked( $path, $deadline = null, $create = false ) {
 				return false;
 			}
 		};
@@ -1064,7 +1064,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			protected function scan_for_issues() {
 				return true;
 			}
-			public function write_locked( $path, $data, $guard = null ) {
+			public function write_locked( $path, $data, $guard = null, $create = false ) {
 				$this->last_error = 'Timed out waiting for the .htaccess lock.';
 				return false;
 			}
@@ -1224,5 +1224,56 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 		$this->assertFileDoesNotExist( $this->backup_path() );
 		$this->assertFileExists( $note );
+	}
+
+	/**
+	 * An unreadable backup doesn't count as "put back to the backup" for an empty file.
+	 *
+	 * @return void
+	 */
+	public function test_an_unreadable_backup_does_not_clear_the_quarantine() {
+		$this->skip_if_root();
+		$note = $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending';
+		$this->put( $note, hash( 'sha256', 'something else' ) );
+		$this->put( $this->path, '' );
+		$this->put( $this->backup_path(), self::GOOD );
+		chmod( $this->backup_path(), 0000 );
+
+		$updater = $this->updater();
+		$result  = $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+		chmod( $this->backup_path(), 0644 );
+
+		$this->assertFalse( $result );
+		$this->assertStringContainsString( 'may not have finished', $updater->get_last_error() );
+		$this->assertSame( '', $this->get( $this->path ) );
+		$this->assertFileExists( $note );
+	}
+
+	/**
+	 * Opening for an update never recreates a file that has disappeared.
+	 *
+	 * @return void
+	 */
+	public function test_open_locked_does_not_create_a_missing_file() {
+		wp_delete_file( $this->path );
+		$updater = $this->updater();
+
+		$this->assertFalse( $updater->call( 'open_locked', $this->path ) );
+		$this->assertFileDoesNotExist( $this->path );
+	}
+
+	/**
+	 * A forced restore may recreate a deleted .htaccess from the validated backup.
+	 *
+	 * @return void
+	 */
+	public function test_forced_restore_recreates_a_deleted_file() {
+		wp_delete_file( $this->path );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		$result = $this->scanner( null, 0 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+
+		$this->assertTrue( $result['restored'] );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 	}
 }

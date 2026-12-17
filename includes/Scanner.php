@@ -446,7 +446,8 @@ class Scanner {
 			return true;
 		};
 
-		if ( ! $this->updater->write_locked( $path, $backup_raw, $guard ) ) {
+		// $create: restoring a deleted .htaccess from the validated backup is allowed.
+		if ( ! $this->updater->write_locked( $path, $backup_raw, $guard, true ) ) {
 			$result['full_file_issues'][] = $changed
 				? 'File changed since it was checked; not restoring.'
 				: trim( 'Backup restore failed. ' . $this->updater->get_last_error() );
