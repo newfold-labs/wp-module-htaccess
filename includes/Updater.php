@@ -138,7 +138,9 @@ class Updater {
 
 		// Cheap pre-check without the exclusive lock: most calls (e.g. the
 		// admin_init reconcile) change nothing and should not lock the file.
-		$preview = $this->read_file( $path, $deadline );
+		// Skip the shortcut while a pending-write note exists: the locked path
+		// must decide whether an earlier write finished.
+		$preview = file_exists( $this->get_pending_note_path( $path ) ) ? '' : $this->read_file( $path, $deadline );
 		if ( '' !== $preview ) {
 			// A complete read under the shared lock that fails validation: the
 			// locked path would refuse too, so don't take the exclusive lock.
@@ -170,6 +172,14 @@ class Updater {
 		if ( ! $this->is_complete_read( $fp, $current_raw ) ) {
 			$this->release_lock( $fp );
 			$this->last_error = 'Could not read .htaccess in full; not writing.';
+			return false;
+		}
+
+		// A writer that replaces the file by rename() leaves us holding the old
+		// inode: writing it would change nothing live and back up stale contents.
+		if ( ! $this->is_same_file( $fp, $path ) ) {
+			$this->release_lock( $fp );
+			$this->last_error = '.htaccess was replaced by another writer while we waited; will retry on the next run.';
 			return false;
 		}
 
@@ -836,6 +846,25 @@ class Updater {
 	}
 
 	/**
+	 * Whether an open handle still refers to the file at $path (same device and inode).
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param resource $fp   Open handle.
+	 * @param string   $path File path.
+	 * @return bool
+	 */
+	protected function is_same_file( $fp, $path ) {
+		$open = fstat( $fp );
+		clearstatcache( true, (string) $path );
+		$live = stat( (string) $path );
+		if ( ! is_array( $open ) || ! is_array( $live ) ) {
+			return false;
+		}
+		return $open['dev'] === $live['dev'] && $open['ino'] === $live['ino'];
+	}
+
+	/**
 	 * Whether a read returned the whole file: a string as long as the file is.
 	 *
 	 * A short read can stop on a valid boundary and pass validation, so the
@@ -1024,6 +1053,11 @@ class Updater {
 		if ( ! $this->is_complete_read( $fp, $current ) ) {
 			$this->release_lock( $fp );
 			$this->last_error = 'Could not read .htaccess in full; not writing.';
+			return false;
+		}
+		if ( ! $this->is_same_file( $fp, $path ) ) {
+			$this->release_lock( $fp );
+			$this->last_error = '.htaccess was replaced by another writer while we waited; not writing.';
 			return false;
 		}
 		if ( null !== $guard && ! call_user_func( $guard, $current ) ) {

@@ -1154,4 +1154,53 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertFalse( $result );
 		$this->assertSame( array( 'The current .htaccess fails validation; not building on it.' ), $reasons );
 	}
+
+	/**
+	 * A pending note is checked even when the block already matches (no-op shortcut).
+	 *
+	 * @return void
+	 */
+	public function test_a_pending_note_is_checked_on_a_no_op() {
+		$note    = $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending';
+		$updater = $this->updater();
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$applied = $this->get( $this->path );
+
+		// An earlier write that was meant to produce something else didn't finish.
+		$this->put( $note, hash( 'sha256', $applied . "# BEGIN Z\n# END Z\n" ) );
+		wp_delete_file( $this->backup_path() );
+
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( 'may not have finished', $updater->get_last_error() );
+		$this->assertFileExists( $note );
+	}
+
+	/**
+	 * If another writer renames a new file over .htaccess while we hold the old
+	 * one, we don't write the stale inode or back it up.
+	 *
+	 * @return void
+	 */
+	public function test_a_file_replaced_by_rename_is_not_written() {
+		$theirs  = self::GOOD . "# BEGIN Theirs\nHeader set Z \"3\"\n# END Theirs\n";
+		$path    = $this->path;
+		$done    = false;
+		$on_read = function ( $fp, $raw ) use ( $path, $theirs, &$done ) {
+			if ( ! $done ) {
+				$done = true;
+				$tmp  = $path . '.other';
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- simulating another plugin.
+				file_put_contents( $tmp, $theirs );
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- simulating a rename-based writer.
+				rename( $tmp, $path );
+			}
+			return $raw;
+		};
+
+		$updater = $this->updater( false, $on_read );
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( 'replaced by another writer', $updater->get_last_error() );
+		$this->assertSame( $theirs, $this->get( $this->path ) );
+		$this->assertFileDoesNotExist( $this->backup_path() );
+	}
 }
