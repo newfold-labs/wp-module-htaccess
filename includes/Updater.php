@@ -251,7 +251,7 @@ class Updater {
 				$this->last_error = 'The post-write health check failed, but another writer changed .htaccess since; left their version in place.';
 			} else {
 				$reason           = $this->last_error;
-				$this->last_error = 'The post-write health check failed and the rollback could not be written; .htaccess still holds the new contents. ' . $reason;
+				$this->last_error = trim( 'The post-write health check failed and the rollback did not complete; check .htaccess (the backup is .htaccess.nfd-backup). ' . $reason );
 			}
 			return false;
 		}
@@ -984,6 +984,17 @@ class Updater {
 	 */
 	protected function replace_locked_contents( $fp, $path, $previous, $data ) {
 		$note = $this->get_pending_note_path( $path );
+
+		// An unresolved note from an earlier interrupted write must survive this
+		// write unless this write resolves it (the file ends up as $data).
+		clearstatcache( true, $note );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- 64-byte local file next to .htaccess.
+		$prior_note = file_exists( $note ) ? file_get_contents( $note ) : null;
+		if ( false === $prior_note ) {
+			$this->last_error = 'An earlier pending-write note exists but cannot be read; not writing.';
+			return false;
+		}
+
 		if ( ! $this->write_file_atomic( $note, hash( 'sha256', (string) $data ) ) ) {
 			$this->last_error = 'Could not record the pending write; .htaccess was not changed.';
 			return false;
@@ -1002,8 +1013,16 @@ class Updater {
 				$this->last_error = 'Writing .htaccess reported success but the file did not read back as written, and the previous contents could not be confirmed; left the pending-write note in place. Restore it from .htaccess.nfd-backup.';
 			}
 		}
-		if ( is_string( $now ) && ( (string) $data === $now || (string) $previous === $now ) ) {
+		if ( is_string( $now ) && (string) $data === $now ) {
 			$this->delete_quietly( $note );
+		} elseif ( is_string( $now ) && (string) $previous === $now ) {
+			// Back to the pre-write file: restore the earlier note if there was
+			// one (that file may itself be an interrupted write), else clear it.
+			if ( null !== $prior_note ) {
+				$this->write_file_atomic( $note, $prior_note );
+			} else {
+				$this->delete_quietly( $note );
+			}
 		}
 
 		// flock() can't stop another process from renaming a new file over the

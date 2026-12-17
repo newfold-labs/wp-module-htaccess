@@ -1072,7 +1072,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
 
 		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
-		$this->assertStringStartsWith( 'The post-write health check failed and the rollback could not be written', $updater->get_last_error() );
+		$this->assertStringStartsWith( 'The post-write health check failed and the rollback did not complete', $updater->get_last_error() );
 		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
 	}
 
@@ -1414,5 +1414,44 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		flock( $probe, LOCK_UN );
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 		fclose( $probe );
+	}
+
+	/**
+	 * A failed restore that puts back an interrupted file keeps the earlier quarantine.
+	 *
+	 * @return void
+	 */
+	public function test_a_failed_restore_keeps_an_earlier_quarantine() {
+		$note  = $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending';
+		$prior = hash( 'sha256', 'what an interrupted write meant to produce' );
+		$this->put( $note, $prior );
+		$this->put( $this->path, '' );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- override inherits the parent docblock
+		$failing = new class() extends Updater {
+			/**
+			 * Calls to put_handle().
+			 *
+			 * @var int
+			 */
+			public $puts = 0;
+			protected function put_handle( $fp, $data ) {
+				++$this->puts;
+				// The restore write fails; the put-back of the previous contents works.
+				return 1 === $this->puts ? false : parent::put_handle( $fp, $data );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$result = $this->scanner( null, 500, $failing )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+
+		$this->assertFalse( $result['restored'] );
+		$this->assertSame( '', $this->get( $this->path ) );
+		$this->assertSame( $prior, $this->get( $note ) );
+
+		$updater = $this->updater();
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( 'may not have finished', $updater->get_last_error() );
 	}
 }
