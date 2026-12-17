@@ -313,7 +313,7 @@ class Scanner {
 	 *
 	 * Steps:
 	 *  - Pre-check: whole-file validation + loopback HTTP HEAD; restore only if the file
-	 *    fails validation and the site returns a 5xx (either one with $force).
+	 *    fails validation and the site returns a 5xx ($force waives the 5xx).
 	 *  - Restore latest backup over .htaccess.
 	 *  - Validate the restored full file.
 	 *  - Re-scan the NFD block and remediate it if needed.
@@ -323,8 +323,8 @@ class Scanner {
 	 * @param Context    $context   Context snapshot.
 	 * @param Fragment[] $fragments Enabled NFD fragments used to recompose our block.
 	 * @param string     $version   Module version string for the NFD header.
-	 * @param bool       $force     Operator override (CLI --force): restore when the file fails
-	 *                              validation or the site returns a 5xx, without requiring both.
+	 * @param bool       $force     Operator override (CLI --force): restore a file that fails
+	 *                              validation even if the site isn't returning a 5xx.
 	 *                              Backup validation, the lock and the unchanged-file check still apply.
 	 * @return array {
 	 *   @type bool     restored           True if a backup was restored.
@@ -356,10 +356,9 @@ class Scanner {
 		// back to an old backup, and a 5xx with a valid file is not a file problem.
 		// A failed loopback (status 0: blocked request, SSL error, no home URL)
 		// says nothing about the file, so it never triggers a restore.
+		// $force only waives the 5xx requirement: a valid file is never replaced.
 		$bad_http      = isset( $pre['http_status'] ) && $pre['http_status'] >= 500 && $pre['http_status'] < 600;
-		$needs_restore = $force
-			? ( empty( $pre['file_valid'] ) || $bad_http )
-			: ( empty( $pre['file_valid'] ) && $bad_http );
+		$needs_restore = empty( $pre['file_valid'] ) && ( $force || $bad_http );
 
 		$path = $this->get_htaccess_path();
 		if ( '' === $path ) {
