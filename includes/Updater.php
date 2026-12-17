@@ -41,7 +41,7 @@ class Updater {
 	private $text_validator = null;
 
 	/**
-	 * Why the last apply_managed_block() call didn't write ('' when it did or had nothing to do).
+	 * Why the last write attempt (apply_managed_block() or write_locked()) didn't write ('' when it did or had nothing to do).
 	 *
 	 * @var string
 	 */
@@ -868,7 +868,8 @@ class Updater {
 	 * @return bool True when written.
 	 */
 	public function write_locked( $path, $data, $guard = null ) {
-		$fp = $this->open_locked( $path );
+		$this->last_error = '';
+		$fp               = $this->open_locked( $path );
 		if ( false === $fp ) {
 			return false;
 		}
@@ -932,7 +933,7 @@ class Updater {
 	}
 
 	/**
-	 * Why the last apply_managed_block() call didn't write, for the CLI and logs.
+	 * Why the last write attempt (apply_managed_block() or write_locked()) didn't write, for the CLI and logs.
 	 *
 	 * @since 1.1.1
 	 *
