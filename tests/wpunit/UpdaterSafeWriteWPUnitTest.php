@@ -981,4 +981,88 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertSame( 2, $updater->puts );
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 	}
+
+	/**
+	 * Without the shared lock (locking not supported) a read counts as failed.
+	 *
+	 * @return void
+	 */
+	public function test_read_without_a_lock_counts_as_failed() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- override inherits the parent docblock
+		$updater = new class() extends Updater {
+			protected function acquire_lock( $fp, $operation, $deadline = null ) {
+				return null;
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertSame( '', $updater->read_complete_file( $this->path ) );
+	}
+
+	/**
+	 * When the write and the put-back both fail, that is reported, not hidden.
+	 *
+	 * @return void
+	 */
+	public function test_a_failed_write_and_put_back_is_reported() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function put_handle( $fp, $data ) {
+				return false;
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( 'could not be put back', $updater->get_last_error() );
+	}
+
+	/**
+	 * A rollback that can't be written is reported as such, not as rolled back.
+	 *
+	 * @return void
+	 */
+	public function test_a_failed_rollback_is_reported() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function scan_for_issues() {
+				return true;
+			}
+			public function write_locked( $path, $data, $guard = null ) {
+				$this->last_error = 'Timed out waiting for the .htaccess lock.';
+				return false;
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringStartsWith( 'The post-write health check failed and the rollback could not be written', $updater->get_last_error() );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
+	}
 }

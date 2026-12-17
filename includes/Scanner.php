@@ -449,7 +449,7 @@ class Scanner {
 		if ( ! $this->updater->write_locked( $path, $backup_raw, $guard ) ) {
 			$result['full_file_issues'][] = $changed
 				? 'File changed since it was checked; not restoring.'
-				: 'Backup restore failed.';
+				: trim( 'Backup restore failed. ' . $this->updater->get_last_error() );
 			return $result;
 		}
 

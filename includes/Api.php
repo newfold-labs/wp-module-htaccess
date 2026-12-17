@@ -273,20 +273,22 @@ class Api {
 			$fragments = array();
 		}
 
-		// Replace an entry with the same ID in place (keeping the order, so an
-		// unchanged stash stays identical), or append a new one.
-		$id       = method_exists( $fragment, 'id' ) ? (string) $fragment->id() : '';
-		$stashed  = array_values( $fragments );
-		$replaced = false;
-		foreach ( $stashed as $i => $existing ) {
-			if ( '' !== $id && $existing instanceof Fragment && method_exists( $existing, 'id' ) && (string) $existing->id() === $id ) {
-				$stashed[ $i ] = $fragment;
-				$replaced      = true;
-				break;
+		// One entry per fragment ID, kept at its first position so an unchanged
+		// stash stays identical. This also collapses duplicates left by older
+		// versions, which appended on every call. The new fragment replaces its
+		// ID's entry, or is appended.
+		$stashed = array();
+		$index   = array();
+		foreach ( array_merge( array_values( $fragments ), array( $fragment ) ) as $entry ) {
+			$entry_id = ( $entry instanceof Fragment && method_exists( $entry, 'id' ) ) ? (string) $entry->id() : '';
+			if ( '' !== $entry_id && isset( $index[ $entry_id ] ) ) {
+				$stashed[ $index[ $entry_id ] ] = $entry;
+				continue;
 			}
-		}
-		if ( ! $replaced ) {
-			$stashed[] = $fragment;
+			if ( '' !== $entry_id ) {
+				$index[ $entry_id ] = count( $stashed );
+			}
+			$stashed[] = $entry;
 		}
 
 		update_site_option( $option_key, $stashed );

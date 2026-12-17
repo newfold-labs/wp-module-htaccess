@@ -62,6 +62,7 @@ class ApiWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase {
 		$prop->setValue( null, $this->saved_manager );
 		Api::registry()->unregister( 'test-a' );
 		Api::registry()->unregister( 'test-b' );
+		Api::registry()->unregister( 'test-c' );
 		delete_site_option( Options::get_option_name( 'early_fragments' ) );
 		delete_site_transient( Options::get_option_name( 'needs_update' ) );
 		parent::tearDown();
@@ -121,6 +122,31 @@ class ApiWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase {
 		remove_action( 'update_site_option_' . $option, $count );
 
 		$this->assertSame( 0, $writes );
+	}
+
+	/**
+	 * Duplicates left in the stash by older versions are collapsed on the next register.
+	 *
+	 * @return void
+	 */
+	public function test_early_stash_collapses_existing_duplicates() {
+		update_site_option(
+			Options::get_option_name( 'early_fragments' ),
+			array(
+				new ApiTestFragment( 'test-a', 'Header set A "1"' ),
+				new ApiTestFragment( 'test-b', 'Header set B "1"' ),
+				new ApiTestFragment( 'test-a', 'Header set A "2"' ),
+			)
+		);
+
+		Api::register( new ApiTestFragment( 'test-c', 'Header set C "1"' ) );
+
+		$stash = array_values( (array) get_site_option( Options::get_option_name( 'early_fragments' ), array() ) );
+		$this->assertCount( 3, $stash );
+		$this->assertSame( 'test-a', $stash[0]->id() );
+		$this->assertSame( 'Header set A "2"', $stash[0]->render( null ) );
+		$this->assertSame( 'test-b', $stash[1]->id() );
+		$this->assertSame( 'test-c', $stash[2]->id() );
 	}
 
 	/**

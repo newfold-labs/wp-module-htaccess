@@ -155,12 +155,17 @@ class Updater {
 			return true;
 		}
 
-		$written = $this->refresh_single_backup( $path, $current_raw, true )
-			&& $this->write_handle( $fp, $final, $current_raw );
-		$this->release_lock( $fp );
+		if ( ! $this->refresh_single_backup( $path, $current_raw, true ) ) {
+			$this->release_lock( $fp );
+			$this->last_error = 'Could not refresh the backup; .htaccess was not changed.';
+			return false;
+		}
 
+		// write_handle() sets last_error itself, saying whether the previous
+		// contents could be put back.
+		$written = $this->write_handle( $fp, $final, $current_raw );
+		$this->release_lock( $fp );
 		if ( ! $written ) {
-			$this->last_error = 'Writing .htaccess or its backup failed; the file was left as it was.';
 			return false;
 		}
 
@@ -170,14 +175,23 @@ class Updater {
 		// another request may have replaced it since. Roll back only if the file
 		// still holds what we wrote, so another writer's later change is kept.
 		if ( $this->scan_for_issues() ) {
-			$this->write_locked(
+			$changed_since = false;
+			$rolled_back   = $this->write_locked(
 				$path,
 				$current_raw,
-				static function ( $current ) use ( $final ) {
-					return $current === $final;
+				static function ( $current ) use ( $final, &$changed_since ) {
+					$changed_since = ( $current !== $final );
+					return ! $changed_since;
 				}
 			);
-			$this->last_error = 'The post-write health check failed; rolled back to the previous contents.';
+			if ( $rolled_back ) {
+				$this->last_error = 'The post-write health check failed; rolled back to the previous contents.';
+			} elseif ( $changed_since ) {
+				$this->last_error = 'The post-write health check failed, but another writer changed .htaccess since; left their version in place.';
+			} else {
+				$reason           = $this->last_error;
+				$this->last_error = 'The post-write health check failed and the rollback could not be written; .htaccess still holds the new contents. ' . $reason;
+			}
 			return false;
 		}
 
@@ -661,12 +675,11 @@ class Updater {
 		if ( false === $fp ) {
 			return '';
 		}
-		// If the lock times out, the read could be partial, so treat it as failed.
-		// Where locking isn't supported at all, read anyway: this read never leads
-		// to a write by itself (writes re-read under open_locked(), which fails
-		// closed), and a short read is still caught by the size check.
+		// Without the shared lock (timed out, or locking not supported) the read
+		// could catch a writer mid-write at a valid-looking length, so treat it as
+		// failed rather than read unlocked.
 		$locked = $this->acquire_lock( $fp, LOCK_SH, $deadline );
-		if ( false === $locked ) {
+		if ( true !== $locked ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			return '';
@@ -675,9 +688,7 @@ class Updater {
 		if ( ! $this->is_complete_read( $fp, $buf ) ) {
 			$buf = '';
 		}
-		if ( $locked ) {
-			flock( $fp, LOCK_UN );
-		}
+		flock( $fp, LOCK_UN );
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 		fclose( $fp );
 		return (string) $buf;
@@ -823,8 +834,10 @@ class Updater {
 		if ( $this->put_handle( $fp, $data ) ) {
 			return true;
 		}
-		if ( null !== $previous ) {
-			$this->put_handle( $fp, (string) $previous );
+		if ( null !== $previous && $this->put_handle( $fp, (string) $previous ) ) {
+			$this->last_error = 'Writing .htaccess failed; the previous contents were put back.';
+		} else {
+			$this->last_error = 'Writing .htaccess failed and the previous contents could not be put back; .htaccess may be incomplete. Restore it from .htaccess.nfd-backup.';
 		}
 		return false;
 	}
@@ -874,7 +887,12 @@ class Updater {
 			return false;
 		}
 		$current = $this->read_handle( $fp );
-		if ( ! $this->is_complete_read( $fp, $current ) || ( null !== $guard && ! call_user_func( $guard, $current ) ) ) {
+		if ( ! $this->is_complete_read( $fp, $current ) ) {
+			$this->release_lock( $fp );
+			$this->last_error = 'Could not read .htaccess in full; not writing.';
+			return false;
+		}
+		if ( null !== $guard && ! call_user_func( $guard, $current ) ) {
 			$this->release_lock( $fp );
 			return false;
 		}
