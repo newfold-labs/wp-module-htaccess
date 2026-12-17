@@ -588,13 +588,14 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	/**
 	 * Scanner bound to the test file.
 	 *
-	 * @param string|null $htaccess_read What an unlocked read returns, or null to read the file.
-	 * @param int         $http_status   Loopback status to report (0 = unreachable).
+	 * @param string|null  $htaccess_read What an unlocked read returns, or null to read the file.
+	 * @param int          $http_status   Loopback status to report (0 = unreachable).
+	 * @param Updater|null $updater       Updater to use (default: the test updater).
 	 * @return Scanner
 	 */
-	private function scanner( $htaccess_read = null, $http_status = 0 ) {
+	private function scanner( $htaccess_read = null, $http_status = 0, $updater = null ) {
 		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
-		return new class( $this->updater(), new Validator(), $this->path, $htaccess_read, $http_status ) extends Scanner {
+		return new class( $updater ? $updater : $this->updater(), new Validator(), $this->path, $htaccess_read, $http_status ) extends Scanner {
 			/**
 			 * Test file.
 			 *
@@ -832,5 +833,143 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 
 		$this->assertFalse( $result['restored'] );
 		$this->assertSame( $flagged, $this->get( $this->path ) );
+	}
+
+	/**
+	 * Fragment patches() and the validator's filter never run while we hold the lock.
+	 *
+	 * @return void
+	 */
+	public function test_plugin_code_does_not_run_under_the_lock() {
+		$path   = $this->path;
+		$probes = array();
+		$probe  = function () use ( $path, &$probes ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+			$fp       = fopen( $path, 'rb' );
+			$free     = flock( $fp, LOCK_EX | LOCK_NB );
+			$probes[] = $free ? 'free' : 'blocked';
+			if ( $free ) {
+				flock( $fp, LOCK_UN );
+			}
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			fclose( $fp );
+		};
+
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- Fragment interface impl in anonymous class
+		$fragment = new class( $probe ) implements Fragment {
+			/**
+			 * Probe callback.
+			 *
+			 * @var callable
+			 */
+			private $probe;
+			public function __construct( $probe ) {
+				$this->probe = $probe;
+			}
+			public function id() {
+				return 'test-lock-probe';
+			}
+			public function priority() {
+				return 50;
+			}
+			public function exclusive() {
+				return false;
+			}
+			public function is_enabled( $context ) {
+				return true;
+			}
+			public function render( $context ) {
+				return '';
+			}
+			public function patches( $context ) {
+				call_user_func( $this->probe );
+				return array();
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+		$formats_filter = function ( $formats ) use ( $probe ) {
+			call_user_func( $probe );
+			return $formats;
+		};
+
+		Api::registry()->register( $fragment );
+		add_filter( 'nfd_htaccess_known_block_formats', $formats_filter );
+		$result = $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+		remove_filter( 'nfd_htaccess_known_block_formats', $formats_filter );
+		Api::registry()->unregister( 'test-lock-probe' );
+
+		$this->assertTrue( $result );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
+		$this->assertContains( 'free', $probes );
+		$this->assertNotContains( 'blocked', $probes );
+	}
+
+	/**
+	 * A backup that can't be read in full is never restored.
+	 *
+	 * @return void
+	 */
+	public function test_daily_restore_refuses_an_incomplete_backup_read() {
+		$flagged = self::GOOD . "# BEGIN custom redirects\nRedirect 301 /a /b\n";
+		$this->put( $this->path, $flagged );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- override inherits the parent docblock
+		$updater = new class() extends Updater {
+			protected function is_complete_read( $fp, $buf ) {
+				return false;
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertSame( '', $updater->read_complete_file( $this->backup_path() ) );
+
+		$result = $this->scanner( null, 500, $updater )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+
+		$this->assertFalse( $result['restored'] );
+		$this->assertContains( 'Backup is empty or invalid; not restoring.', $result['full_file_issues'] );
+		$this->assertSame( $flagged, $this->get( $this->path ) );
+	}
+
+	/**
+	 * If a write fails part-way, the previous contents are put back.
+	 *
+	 * @return void
+	 */
+	public function test_a_failed_write_puts_the_previous_contents_back() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class() extends Updater {
+			/**
+			 * Calls to put_handle().
+			 *
+			 * @var int
+			 */
+			public $puts = 0;
+			protected function put_handle( $fp, $data ) {
+				++$this->puts;
+				if ( 1 === $this->puts ) {
+					// Simulate a write that stops half-way (e.g. disk full).
+					rewind( $fp );
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
+					fwrite( $fp, substr( $data, 0, 10 ) );
+					ftruncate( $fp, 10 );
+					return false;
+				}
+				return parent::put_handle( $fp, $data );
+			}
+			public function call( $method, ...$args ) {
+				return $this->$method( ...$args );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$fp = $updater->call( 'open_locked', $this->path );
+		$this->assertNotFalse( $fp );
+		$ok = $updater->call( 'write_handle', $fp, "# BEGIN New\n# END New\n", self::GOOD );
+		$updater->call( 'release_lock', $fp );
+
+		$this->assertFalse( $ok );
+		$this->assertSame( 2, $updater->puts );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 	}
 }

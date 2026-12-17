@@ -91,6 +91,13 @@ class Updater {
 		$context   = Context::from_wp( array() );
 		$fragments = Api::registry()->enabled_fragments( $context );
 
+		// Resolve everything that runs plugin code (fragment patches(), the
+		// validator's known-formats filter) now, so none of it runs while the
+		// exclusive lock is held below: a callback that touched .htaccess would
+		// otherwise wait on our own lock.
+		$patches = $this->collect_fragment_patches( $fragments, $context );
+		$this->text_validator()->preload_known_block_formats();
+
 		// One lock budget for the whole call (preview read + exclusive lock),
 		// so a contended file costs at most $lock_timeout seconds in total.
 		$deadline = microtime( true ) + (float) $this->lock_timeout;
@@ -99,7 +106,7 @@ class Updater {
 		// admin_init reconcile) change nothing and should not lock the file.
 		$preview = $this->read_file( $path, $deadline );
 		if ( '' !== $preview && $this->is_safe_base( $path, $preview ) ) {
-			$planned = $this->plan_managed_block( $preview, $body, $host, $version, $legacy_labels, $context, $fragments );
+			$planned = $this->plan_managed_block( $preview, $body, $host, $version, $legacy_labels, $patches );
 			if ( null === $planned ) {
 				return true;
 			}
@@ -125,7 +132,7 @@ class Updater {
 			return false;
 		}
 
-		$final = $this->plan_managed_block( $current_raw, $body, $host, $version, $legacy_labels, $context, $fragments );
+		$final = $this->plan_managed_block( $current_raw, $body, $host, $version, $legacy_labels, $patches );
 		if ( null === $final ) {
 			$this->release_lock( $fp );
 			return true;
@@ -165,16 +172,15 @@ class Updater {
 	 *
 	 * @since 1.1.1
 	 *
-	 * @param string     $current_raw   Current file contents.
-	 * @param string     $body          Block body.
-	 * @param string     $host          Host label for header.
-	 * @param string     $version       Module version string for header.
-	 * @param array      $legacy_labels Legacy labels to remove.
-	 * @param mixed      $context       Context snapshot.
-	 * @param Fragment[] $fragments     Enabled fragments.
+	 * @param string  $current_raw   Current file contents.
+	 * @param string  $body          Block body.
+	 * @param string  $host          Host label for header.
+	 * @param string  $version       Module version string for header.
+	 * @param array   $legacy_labels Legacy labels to remove.
+	 * @param array[] $patches       Fragment patches from collect_fragment_patches().
 	 * @return string|null New contents, or null when nothing needs to change.
 	 */
-	protected function plan_managed_block( $current_raw, $body, $host, $version, $legacy_labels, $context, $fragments ) {
+	protected function plan_managed_block( $current_raw, $body, $host, $version, $legacy_labels, $patches ) {
 		// Normalize incoming body and compute checksum.
 		$body_norm   = Text::normalize_lf( (string) $body, true );
 		$body_hash   = hash( 'sha256', $body_norm );
@@ -229,7 +235,7 @@ class Updater {
 			}
 
 			// Run patch cleanup/reapply with current enabled fragments
-			$txt = $this->apply_fragment_patches( $txt, $fragments, $context );
+			$txt = $this->apply_fragment_patches( $txt, $patches );
 
 			$txt = Text::collapse_excess_blanks( $txt );
 			$txt = Text::ensure_single_trailing_newline( $txt );
@@ -250,7 +256,7 @@ class Updater {
 		$final = $this->inject_or_replace_managed_block( $after_mig['text'], $lines );
 
 		// Apply fragment patches now (operate on the full file text).
-		$final = $this->apply_fragment_patches( $final, $fragments, $context );
+		$final = $this->apply_fragment_patches( $final, $patches );
 
 		// Normalize once for a clean compare
 		$final_norm   = Text::normalize_lf( (string) $final, false );
@@ -285,14 +291,44 @@ class Updater {
 	}
 
 	/**
-	 * Apply regex patches provided by fragments (optional patches()).
+	 * Collect the regex patches of enabled fragments (their optional patches()).
 	 *
-	 * @param string     $full_text Complete .htaccess text (LF normalized preferred).
+	 * Runs fragment code, so call it before taking a lock on .htaccess.
+	 *
+	 * @since 1.1.1
+	 *
 	 * @param Fragment[] $fragments Enabled fragments.
 	 * @param mixed      $context   Optional context.
+	 * @return array[] Patch arrays (scope, pattern, replacement, limit), in fragment order.
+	 */
+	protected function collect_fragment_patches( $fragments, $context ) {
+		$patches = array();
+		foreach ( (array) $fragments as $fragment ) {
+			if ( ! $fragment instanceof Fragment || ! method_exists( $fragment, 'patches' ) ) {
+				continue;
+			}
+			foreach ( (array) $fragment->patches( $context ) as $patch ) {
+				if ( is_array( $patch ) ) {
+					$patches[] = $patch;
+				}
+			}
+		}
+		return $patches;
+	}
+
+	/**
+	 * Apply regex patches provided by fragments (optional patches()).
+	 *
+	 * Pure text work: the patches are collected beforehand by collect_fragment_patches().
+	 *
+	 * @since 1.0.0
+	 * @since 1.1.1 Takes collected patches instead of fragments and a context.
+	 *
+	 * @param string  $full_text Complete .htaccess text (LF normalized preferred).
+	 * @param array[] $patches   Patches from collect_fragment_patches().
 	 * @return string
 	 */
-	protected function apply_fragment_patches( $full_text, $fragments, $context ) {
+	protected function apply_fragment_patches( $full_text, $patches ) {
 		$text = (string) $full_text;
 
 		// Normalize to LF so anchors behave.
@@ -345,7 +381,7 @@ class Updater {
 		$wp_begin = '~^[ \t]*#\s*BEGIN\s+WordPress\s*$~m';
 		$wp_end   = '~^[ \t]*#\s*END\s+WordPress\s*$~m';
 
-		$managed_label = Config::marker();
+		$managed_label = $this->marker;
 		$mg_begin      = '~^[ \t]*#\s*BEGIN\s+' . preg_quote( $managed_label, '~' ) . '\s*$~m';
 		$mg_end        = '~^[ \t]*#\s*END\s+' . preg_quote( $managed_label, '~' ) . '\s*$~m';
 
@@ -368,62 +404,51 @@ class Updater {
 		}
 
 		// Re-apply patches from currently enabled fragments.
-		foreach ( (array) $fragments as $fragment ) {
-			if ( ! $fragment instanceof Fragment || ! method_exists( $fragment, 'patches' ) ) {
+		foreach ( (array) $patches as $patch ) {
+			$scope       = isset( $patch['scope'] ) ? (string) $patch['scope'] : 'full';
+			$pattern     = isset( $patch['pattern'] ) ? (string) $patch['pattern'] : '';
+			$replacement = isset( $patch['replacement'] ) ? (string) $patch['replacement'] : '';
+			$limit       = isset( $patch['limit'] ) ? (int) $patch['limit'] : -1;
+
+			if ( '' === $pattern ) {
 				continue;
 			}
 
-			$patches = (array) $fragment->patches( $context );
-			if ( empty( $patches ) ) {
+			if ( 'full' === $scope ) {
+				$patched = preg_replace( $pattern, $replacement, $text, $limit );
+				if ( null !== $patched ) {
+					$text = $patched;
+				}
 				continue;
 			}
 
-			foreach ( $patches as $patch ) {
-				$scope       = isset( $patch['scope'] ) ? (string) $patch['scope'] : 'full';
-				$pattern     = isset( $patch['pattern'] ) ? (string) $patch['pattern'] : '';
-				$replacement = isset( $patch['replacement'] ) ? (string) $patch['replacement'] : '';
-				$limit       = isset( $patch['limit'] ) ? (int) $patch['limit'] : -1;
+			$range = null;
+			if ( 'wp_block' === $scope && null !== $wp_range ) {
+				$range = $wp_range;
+			} elseif ( 'managed_block' === $scope && null !== $mg_range ) {
+				$range = $mg_range;
+			}
 
-				if ( '' === $pattern ) {
-					continue;
-				}
+			if ( null === $range ) {
+				continue;
+			}
 
-				if ( 'full' === $scope ) {
-					$patched = preg_replace( $pattern, $replacement, $text, $limit );
-					if ( null !== $patched ) {
-						$text = $patched;
-					}
-					continue;
-				}
+			list( $seg_start, $seg_stop ) = $range;
+			$segment                      = substr( $text, $seg_start, $seg_stop - $seg_start );
+			$patched                      = preg_replace( $pattern, $replacement, $segment, $limit );
+			if ( null === $patched ) {
+				continue;
+			}
 
-				$range = null;
-				if ( 'wp_block' === $scope && null !== $wp_range ) {
-					$range = $wp_range;
-				} elseif ( 'managed_block' === $scope && null !== $mg_range ) {
-					$range = $mg_range;
-				}
+			$text = substr( $text, 0, $seg_start ) . $patched . substr( $text, $seg_stop );
 
-				if ( null === $range ) {
-					continue;
-				}
-
-				list( $seg_start, $seg_stop ) = $range;
-				$segment                      = substr( $text, $seg_start, $seg_stop - $seg_start );
-				$patched                      = preg_replace( $pattern, $replacement, $segment, $limit );
-				if ( null === $patched ) {
-					continue;
-				}
-
-				$text = substr( $text, 0, $seg_start ) . $patched . substr( $text, $seg_stop );
-
-				// Adjust ranges if sizes changed.
-				$delta = strlen( $patched ) - strlen( $segment );
-				if ( 'wp_block' === $scope && null !== $wp_range ) {
-					$wp_range = array( $wp_range[0], $wp_range[1] + $delta );
-				}
-				if ( 'managed_block' === $scope && null !== $mg_range ) {
-					$mg_range = array( $mg_range[0], $mg_range[1] + $delta );
-				}
+			// Adjust ranges if sizes changed.
+			$delta = strlen( $patched ) - strlen( $segment );
+			if ( 'wp_block' === $scope && null !== $wp_range ) {
+				$wp_range = array( $wp_range[0], $wp_range[1] + $delta );
+			}
+			if ( 'managed_block' === $scope && null !== $mg_range ) {
+				$mg_range = array( $mg_range[0], $mg_range[1] + $delta );
 			}
 		}
 		$text = Text::collapse_excess_blanks( $text );
@@ -862,10 +887,36 @@ class Updater {
 	 * @return bool
 	 */
 	protected function is_valid_text( $text ) {
+		return $this->text_validator()->is_valid( Text::normalize_lf( (string) $text, true ), array() );
+	}
+
+	/**
+	 * The Validator this updater reuses for whole-file checks.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @return Validator
+	 */
+	protected function text_validator() {
 		if ( null === $this->text_validator ) {
 			$this->text_validator = new Validator();
 		}
-		return $this->text_validator->is_valid( Text::normalize_lf( (string) $text, true ), array() );
+		return $this->text_validator;
+	}
+
+	/**
+	 * Read a whole file under a shared lock, or '' if it can't be read completely.
+	 *
+	 * For callers outside the Updater (e.g. the Scanner reading the backup before
+	 * a restore): a short read can end on a valid boundary and still validate.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string $path File path.
+	 * @return string
+	 */
+	public function read_complete_file( $path ) {
+		return $this->read_file( $path );
 	}
 
 	/**

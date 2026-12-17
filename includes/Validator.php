@@ -44,6 +44,13 @@ class Validator {
 	protected $errors = array();
 
 	/**
+	 * Known block formats resolved by preload_known_block_formats(), or null.
+	 *
+	 * @var array<string, string>|null
+	 */
+	private $preloaded_formats = null;
+
+	/**
 	 * Known third-party block formats, allowing a WP filter to add more.
 	 *
 	 * A filter returning an empty array turns the list off; a non-array
@@ -54,6 +61,10 @@ class Validator {
 	 * @return array<string, string> Opening comment text => END label.
 	 */
 	protected function known_block_formats() {
+		if ( null !== $this->preloaded_formats ) {
+			return $this->preloaded_formats;
+		}
+
 		$formats = self::KNOWN_BLOCK_FORMATS;
 
 		if ( function_exists( 'apply_filters' ) ) {
@@ -79,6 +90,21 @@ class Validator {
 		}
 
 		return $clean;
+	}
+
+	/**
+	 * Resolve the known block formats (running the filter) once, up front.
+	 *
+	 * Later validations on this instance reuse the result, so a caller that
+	 * validates while holding a file lock doesn't run plugin filter code then.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @return void
+	 */
+	public function preload_known_block_formats() {
+		$this->preloaded_formats = null;
+		$this->preloaded_formats = $this->known_block_formats();
 	}
 
 	/**
