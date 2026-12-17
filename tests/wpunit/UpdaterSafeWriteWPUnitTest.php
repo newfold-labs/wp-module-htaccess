@@ -1298,17 +1298,28 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			protected function get_htaccess_path() {
 				return $this->test_path;
 			}
+			/**
+			 * Calls to put_handle().
+			 *
+			 * @var int
+			 */
+			public $puts = 0;
 			protected function put_handle( $fp, $data ) {
-				// Claims success but drops the last byte (e.g. a lost buffered write).
-				parent::put_handle( $fp, substr( $data, 0, -1 ) );
-				return true;
+				++$this->puts;
+				if ( 1 === $this->puts ) {
+					// Claims success but drops the last byte (e.g. a lost buffered write).
+					parent::put_handle( $fp, substr( $data, 0, -1 ) );
+					return true;
+				}
+				return parent::put_handle( $fp, $data );
 			}
 		};
 		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
 
 		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
-		$this->assertStringContainsString( 'does not hold the new contents', $updater->get_last_error() );
-		$this->assertFileExists( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
+		$this->assertStringContainsString( 'the previous contents were put back', $updater->get_last_error() );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+		$this->assertFileDoesNotExist( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
 	}
 
 	/**
@@ -1372,5 +1383,36 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 
 		$this->assertFalse( $result['restored'] );
 		$this->assertFileDoesNotExist( $this->path );
+	}
+
+	/**
+	 * Another update by this module (holding .htaccess.nfd-lock) is waited for, not raced.
+	 *
+	 * @return void
+	 */
+	public function test_updates_by_this_module_are_serialized_on_the_module_lock() {
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		$holder = fopen( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-lock', 'c' );
+		$this->assertTrue( flock( $holder, LOCK_EX ) );
+
+		$updater = $this->updater( false, null, 0.3 );
+		$result  = $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+
+		flock( $holder, LOCK_UN );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $holder );
+
+		$this->assertFalse( $result );
+		$this->assertStringContainsString( 'another .htaccess update by this module', $updater->get_last_error() );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+
+		// Once it's free, the update goes through and the lock is released again.
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		$probe = fopen( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-lock', 'c' );
+		$this->assertTrue( flock( $probe, LOCK_EX | LOCK_NB ) );
+		flock( $probe, LOCK_UN );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $probe );
 	}
 }

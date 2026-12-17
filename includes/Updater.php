@@ -48,6 +48,13 @@ class Updater {
 	protected $last_error = '';
 
 	/**
+	 * Handle holding the module lock (.htaccess.nfd-lock) while a locked section runs, or null.
+	 *
+	 * @var resource|null
+	 */
+	private $module_lock = null;
+
+	/**
 	 * Updater constructor.
 	 *
 	 * @since 1.0.0
@@ -768,8 +775,15 @@ class Updater {
 			$this->last_error = '.htaccess is not writable (read-only?); left as it is.';
 			return false;
 		}
+		// Serialize this module's own updates on a lock file nobody renames, so the
+		// backup and pending-write note stay consistent even if another writer
+		// replaces .htaccess (a new inode) between two of our updates.
+		if ( ! $this->enter_module_lock( $path, $deadline ) ) {
+			return false;
+		}
 		clearstatcache( true, $path );
 		if ( ! $create && ! file_exists( $path ) ) {
+			$this->leave_module_lock();
 			$this->last_error = '.htaccess does not exist.';
 			return false;
 		}
@@ -778,6 +792,7 @@ class Updater {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 		$fp = fopen( $path, $create ? 'c+' : 'r+' );
 		if ( false === $fp ) {
+			$this->leave_module_lock();
 			$this->last_error = 'Could not open .htaccess for writing.';
 			return false;
 		}
@@ -791,9 +806,60 @@ class Updater {
 				: 'Timed out waiting for the .htaccess lock (another process held it); will retry on the next run.';
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
+			$this->leave_module_lock();
 			return false;
 		}
 		return $fp;
+	}
+
+	/**
+	 * Take the module lock (.htaccess.nfd-lock next to .htaccess).
+	 *
+	 * @since 1.1.1
+	 *
+	 * @param string     $path     .htaccess path.
+	 * @param float|null $deadline Optional microtime() by which the lock must be taken.
+	 * @return bool
+	 */
+	protected function enter_module_lock( $path, $deadline = null ) {
+		if ( null !== $this->module_lock ) {
+			return true;
+		}
+		$lock_path = rtrim( dirname( (string) $path ), "/\\ \t\n\r\0\x0B" ) . DIRECTORY_SEPARATOR . '.htaccess.nfd-lock';
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		$fp = fopen( $lock_path, 'c' );
+		if ( false === $fp ) {
+			$this->last_error = 'Could not open the module lock file (.htaccess.nfd-lock); not writing.';
+			return false;
+		}
+		$locked = $this->acquire_lock( $fp, LOCK_EX, $deadline );
+		if ( true !== $locked ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			fclose( $fp );
+			$this->last_error = ( null === $locked )
+				? 'The filesystem does not support file locking; not writing without a lock.'
+				: 'Timed out waiting for another .htaccess update by this module; will retry on the next run.';
+			return false;
+		}
+		$this->module_lock = $fp;
+		return true;
+	}
+
+	/**
+	 * Release the module lock, if held.
+	 *
+	 * @since 1.1.1
+	 *
+	 * @return void
+	 */
+	protected function leave_module_lock() {
+		if ( null === $this->module_lock ) {
+			return;
+		}
+		flock( $this->module_lock, LOCK_UN );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $this->module_lock );
+		$this->module_lock = null;
 	}
 
 	/**
@@ -841,6 +907,7 @@ class Updater {
 		flock( $fp, LOCK_UN );
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 		fclose( $fp );
+		$this->leave_module_lock();
 	}
 
 	/**
@@ -927,8 +994,13 @@ class Updater {
 		// Trust only what reads back: success means the file now holds exactly $data.
 		$now = $this->read_handle( $fp );
 		if ( $ok && (string) $data !== $now ) {
-			$ok               = false;
-			$this->last_error = 'Writing .htaccess reported success but the file does not hold the new contents; left the pending-write note in place.';
+			$ok = false;
+			if ( $this->put_handle( $fp, (string) $previous ) && (string) $previous === $this->read_handle( $fp ) ) {
+				$now              = (string) $previous;
+				$this->last_error = 'Writing .htaccess reported success but the file did not read back as written; the previous contents were put back.';
+			} else {
+				$this->last_error = 'Writing .htaccess reported success but the file did not read back as written, and the previous contents could not be confirmed; left the pending-write note in place. Restore it from .htaccess.nfd-backup.';
+			}
 		}
 		if ( is_string( $now ) && ( (string) $data === $now || (string) $previous === $now ) ) {
 			$this->delete_quietly( $note );
