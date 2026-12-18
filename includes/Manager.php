@@ -504,7 +504,7 @@ class Manager {
 
 		$context = class_exists( __NAMESPACE__ . '\Context' ) ? Context::from_wp( array() ) : null;
 		$host    = $context ? $context->host() : '';
-		$version = '1.0.0';
+		$version = defined( 'NFD_MODULE_HTACCESS_VERSION' ) ? NFD_MODULE_HTACCESS_VERSION : '1.0.0';
 
 		// Render this fragment alone (normalized, trimmed).
 		$block = (string) $fragment->render( $context );
@@ -588,7 +588,7 @@ class Manager {
 
 		$context = class_exists( __NAMESPACE__ . '\Context' ) ? Context::from_wp( array() ) : null;
 		$host    = $context ? $context->host() : '';
-		$version = '1.0.0';
+		$version = defined( 'NFD_MODULE_HTACCESS_VERSION' ) ? NFD_MODULE_HTACCESS_VERSION : '1.0.0';
 
 		$old_body = isset( $state['body'] ) ? (string) $state['body'] : '';
 		$new_body = $this->compose_from_saved_blocks( $state );

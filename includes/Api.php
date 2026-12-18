@@ -168,12 +168,19 @@ class Api {
 			return;
 		}
 
-		// Fallback if manager has not been injected yet (early calls).
+		// Fallback if manager has not been injected yet (early calls). Keep an
+		// existing marker rather than rewrite it on every call: with the module
+		// switched off nothing consumes it, and consumers call this per request.
+		// The first reason and timestamp win until the marker expires.
+		$key = Options::get_option_name( 'needs_update' );
+		if ( false !== get_site_transient( $key ) ) {
+			return;
+		}
 		$payload = array(
 			'at'     => time(),
 			'reason' => (string) $reason,
 		);
-		set_site_transient( Options::get_option_name( 'needs_update' ), $payload, 5 * MINUTE_IN_SECONDS );
+		set_site_transient( $key, $payload, 5 * MINUTE_IN_SECONDS );
 	}
 
 	/**
@@ -247,6 +254,15 @@ class Api {
 	/**
 	 * Stash a fragment in a site option until the manager is available.
 	 *
+	 * Keyed by fragment ID, so registering the same fragment again replaces it.
+	 * When the manager never boots (module switched off), consumers keep
+	 * registering on every admin request; without this the option would grow
+	 * on each call. An unchanged stash is not rewritten (update_site_option()
+	 * skips identical values).
+	 *
+	 * @since 1.0.0
+	 * @since 1.2.0 One entry per fragment ID.
+	 *
 	 * @param Fragment $fragment Fragment to stash.
 	 * @return void
 	 */
@@ -258,9 +274,25 @@ class Api {
 			$fragments = array();
 		}
 
-		$fragments[] = $fragment;
+		// One entry per fragment ID, kept at its first position so an unchanged
+		// stash stays identical. This also collapses duplicates left by older
+		// versions, which appended on every call. The new fragment replaces its
+		// ID's entry, or is appended.
+		$stashed = array();
+		$index   = array();
+		foreach ( array_merge( array_values( $fragments ), array( $fragment ) ) as $entry ) {
+			$entry_id = ( $entry instanceof Fragment && method_exists( $entry, 'id' ) ) ? (string) $entry->id() : '';
+			if ( '' !== $entry_id && isset( $index[ $entry_id ] ) ) {
+				$stashed[ $index[ $entry_id ] ] = $entry;
+				continue;
+			}
+			if ( '' !== $entry_id ) {
+				$index[ $entry_id ] = count( $stashed );
+			}
+			$stashed[] = $entry;
+		}
 
-		update_site_option( $option_key, $fragments );
+		update_site_option( $option_key, $stashed );
 	}
 
 	/**

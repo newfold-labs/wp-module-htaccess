@@ -31,7 +31,7 @@ if ( ! class_exists( '\WP_CLI' ) ) {
  * - Scan and self-heal ONLY the NFD-managed block (idempotent)
  * - Emergency restore from timestamped backups of the ENTIRE file
  *
- * Subcommands include: status, diagnose, scan, apply, remediate, restore, list-backups.
+ * Subcommands include: status, diagnose, scan, apply, remediate, restore, list_backups.
  */
 class CLI {
 
@@ -267,7 +267,7 @@ class CLI {
 		if ( $ok ) {
 			WP_CLI::success( 'Applied NFD block successfully (or no-op if unchanged).' );
 		} else {
-			WP_CLI::error( 'Failed to apply NFD block.' );
+			WP_CLI::error( 'Failed to apply NFD block.' . $this->last_write_error() );
 		}
 	}
 
@@ -298,7 +298,7 @@ class CLI {
 			if ( $ok ) {
 				WP_CLI::success( 'Remediation applied.' );
 			} else {
-				WP_CLI::error( 'Remediation failed.' );
+				WP_CLI::error( 'Remediation failed.' . $this->last_write_error() );
 			}
 		} else {
 			WP_CLI::success( 'No remediation needed.' );
@@ -313,12 +313,17 @@ class CLI {
 	 * [--version=<version>]
 	 * : Version string written to the managed header on re-apply. Default: 1.0.0
 	 *
+	 * [--force]
+	 * : Restore when the file fails validation even if the site does not return a 5xx
+	 * (by default both are required). The backup is still validated first.
+	 *
 	 * ## EXAMPLES
 	 *
 	 *     $ wp newfold htaccess restore --version=1.0.0
+	 *     $ wp newfold htaccess restore --force
 	 *
 	 * @param array $args       Positional arguments. Unused.
-	 * @param array $assoc_args Associative arguments. May contain 'version'.
+	 * @param array $assoc_args Associative arguments. May contain 'version' and 'force'.
 	 * @return void
 	 */
 	public function restore( $args, $assoc_args ) {
@@ -327,7 +332,10 @@ class CLI {
 		$context   = $this->ctx();
 		$fragments = $this->get_enabled_fragments( $context );
 
-		$report = (array) $this->scanner->restore_latest_backup_verified( $context, $fragments, $version );
+		$force  = ! empty( $assoc_args['force'] );
+		$report = (array) ( $force
+			? $this->scanner->force_restore_latest_backup( $context, $fragments, $version )
+			: $this->scanner->restore_latest_backup_verified( $context, $fragments, $version ) );
 
 		$rows = array(
 			array(
@@ -381,7 +389,7 @@ class CLI {
 	 *
 	 * ## EXAMPLES
 	 *
-	 *     $ wp newfold htaccess list-backups
+	 *     $ wp newfold htaccess list_backups
 	 *
 	 * @param array $args       Positional arguments. Unused.
 	 * @param array $assoc_args Associative arguments. Unused.
@@ -511,5 +519,15 @@ class CLI {
 		if ( ! empty( $assoc_args['strict'] ) && ! $ok ) {
 			WP_CLI::halt( 1 );
 		}
+	}
+
+	/**
+	 * " Reason: ..." for the last refused write, or '' when there is none.
+	 *
+	 * @return string
+	 */
+	private function last_write_error() {
+		$reason = $this->scanner->get_last_write_error();
+		return '' !== $reason ? ' Reason: ' . $reason : '';
 	}
 }
