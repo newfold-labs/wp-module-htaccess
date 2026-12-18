@@ -607,7 +607,9 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	}
 
 	/**
-	 * Scanner bound to the test file.
+	 * Scanner bound to the test file. Only the path, the loopback status and
+	 * (optionally) the unlocked read are stubbed; diagnose(), read_file() and
+	 * list_backups() otherwise run as in production.
 	 *
 	 * @param string|null  $htaccess_read What an unlocked read returns, or null to read the file.
 	 * @param int          $http_status   Loopback status to report (0 = unreachable).
@@ -653,11 +655,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 				if ( null !== $this->htaccess_read && $path === $this->test_path ) {
 					return $this->htaccess_read;
 				}
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- reading a local fixture.
-				return file_exists( $path ) ? (string) file_get_contents( $path ) : '';
-			}
-			public function list_backups() {
-				return file_exists( dirname( $this->test_path ) . '/.htaccess.nfd-backup' ) ? array( '.htaccess.nfd-backup' ) : array();
+				return parent::read_file( $path );
 			}
 		};
 		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
@@ -1300,6 +1298,8 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 
 		$result = $this->scanner( null, 0 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
 
+		// diagnose() hashes the empty read of a missing file, so the unchanged-file check passes.
+		$this->assertSame( hash( 'sha256', '' ), $result['precheck']['file_sha256'] );
 		$this->assertTrue( $result['restored'] );
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 	}
@@ -1917,6 +1917,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			$scanner = $this->scanner( null, 500, $this->updater( true ) );
 			$result  = $scanner->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
 
+			$this->assertSame( hash( 'sha256', '' ), $result['precheck']['file_sha256'], $case );
 			$this->assertTrue( $result['restored'], $case );
 			$this->assertFalse( $result['nfd_remediated'], $case );
 			$this->assertSame( 'The post-write health check failed; rolled back to the previous contents.', $scanner->get_last_write_error(), $case );
