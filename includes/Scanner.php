@@ -418,7 +418,10 @@ class Scanner {
 
 		// Respect a read-only .htaccess set by the site owner (same rule as the Updater's writes).
 		if ( ! $this->updater->is_path_writable( $path ) ) {
-			$this->refuse_restore( $result, '.htaccess is read-only; not restoring.' );
+			$this->refuse_restore(
+				$result,
+				file_exists( $path ) ? '.htaccess is read-only; not restoring.' : 'Cannot create .htaccess (its folder is not writable); not restoring.'
+			);
 			return $result;
 		}
 

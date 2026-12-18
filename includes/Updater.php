@@ -677,14 +677,19 @@ class Updater {
 	 * @return bool True on success, false otherwise.
 	 */
 	protected function restore_backup( $path, $expected = null ) {
-		$backup = $this->get_backup_path( $path );
+		$this->last_error = '';
+		$backup           = $this->get_backup_path( $path );
 		if ( ! is_readable( $backup ) ) {
+			$this->last_error = 'Backup is missing or unreadable; not restoring.';
+			$this->report_refusal();
 			return false;
 		}
 		$buf = $this->read_file( $backup );
 
 		// Never restore an empty or invalid backup over the live file.
 		if ( ! $this->is_restorable_backup( $buf ) ) {
+			$this->last_error = 'Backup is empty or invalid; not restoring.';
+			$this->report_refusal();
 			return false;
 		}
 

@@ -768,10 +768,15 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->put( $this->path, $later );
 		$this->put( $this->backup_path(), self::GOOD );
 
-		$result = $this->scanner( $checked, 500 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+		list( $result, $reasons ) = $this->collect_refusals(
+			function () use ( $checked ) {
+				return $this->scanner( $checked, 500 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+			}
+		);
 
 		$this->assertFalse( $result['restored'] );
 		$this->assertContains( 'File changed since it was checked; not restoring.', $result['full_file_issues'] );
+		$this->assertSame( array( 'File changed since it was checked; not restoring.' ), $reasons );
 		$this->assertSame( $later, $this->get( $this->path ) );
 	}
 
@@ -1466,9 +1471,16 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		};
 		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
 
-		$result = $this->scanner( null, 500, $failing )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+		list( $result, $reasons ) = $this->collect_refusals(
+			function () use ( $failing ) {
+				return $this->scanner( null, 500, $failing )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+			}
+		);
 
 		$this->assertFalse( $result['restored'] );
+		// Fired once, by write_locked(); the Scanner doesn't fire it again.
+		$this->assertCount( 1, $reasons );
+		$this->assertStringStartsWith( 'Writing .htaccess failed', $reasons[0] );
 		$this->assertSame( '', $this->get( $this->path ) );
 		$this->assertSame( $prior, $this->get( $note ) );
 
@@ -1797,5 +1809,87 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		);
 		$this->assertFalse( $written );
 		$this->assertSame( array(), $reasons );
+	}
+
+	/**
+	 * The restore asks the Updater whether .htaccess may be written (one rule
+	 * for both), and says which problem it hit.
+	 *
+	 * @return void
+	 */
+	public function test_restore_uses_the_updaters_read_only_rule() {
+		$broken = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\n";
+		$this->put( $this->path, $broken );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$says_no = new class() extends Updater {
+			public function is_path_writable( $path ) {
+				return false;
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$result = $this->scanner( null, 500, $says_no )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+		$this->assertFalse( $result['restored'] );
+		$this->assertContains( '.htaccess is read-only; not restoring.', $result['full_file_issues'] );
+		$this->assertSame( $broken, $this->get( $this->path ) );
+
+		wp_delete_file( $this->path );
+		$result = $this->scanner( null, 500, $says_no )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+		$this->assertFalse( $result['restored'] );
+		$this->assertContains( 'Cannot create .htaccess (its folder is not writable); not restoring.', $result['full_file_issues'] );
+		$this->assertFileDoesNotExist( $this->path );
+	}
+
+	/**
+	 * The restore_backup() method (kept for extenders) says why it didn't
+	 * restore, and reports it once, like the other write paths.
+	 *
+	 * @return void
+	 */
+	public function test_restore_backup_reports_why_it_did_not_restore() {
+		$updater = $this->updater();
+
+		list( $restored, $reasons ) = $this->collect_refusals(
+			function () use ( $updater ) {
+				return $updater->call( 'restore_backup', $this->path );
+			}
+		);
+		$this->assertFalse( $restored );
+		$this->assertSame( 'Backup is missing or unreadable; not restoring.', $updater->get_last_error() );
+		$this->assertSame( array( 'Backup is missing or unreadable; not restoring.' ), $reasons );
+
+		$this->put( $this->backup_path(), substr( self::GOOD, 0, 40 ) );
+		list( $restored, $reasons ) = $this->collect_refusals(
+			function () use ( $updater ) {
+				return $updater->call( 'restore_backup', $this->path );
+			}
+		);
+		$this->assertFalse( $restored );
+		$this->assertSame( 'Backup is empty or invalid; not restoring.', $updater->get_last_error() );
+		$this->assertSame( array( 'Backup is empty or invalid; not restoring.' ), $reasons );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * An emptied .htaccess on a working site gets the managed block back from
+	 * the restore path: an empty file "fails validation" for diagnose(), but the
+	 * Updater builds on it, so the block update must still be attempted.
+	 *
+	 * @return void
+	 */
+	public function test_an_emptied_file_on_a_working_site_gets_its_block_back() {
+		$key = Options::get_option_name( 'saved_state' );
+		$set = is_multisite() ? 'update_site_option' : 'update_option';
+		$set( $key, array( 'body' => self::BODY ) );
+		$this->put( $this->path, '' );
+
+		$result = $this->scanner( null, 200 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+
+		$this->assertFalse( $result['restored'] );
+		$this->assertTrue( $result['nfd_remediated'] );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
+		$this->assertStringContainsString( 'Header set X "1"', $this->get( $this->path ) );
 	}
 }
