@@ -320,6 +320,40 @@ class Scanner {
 	}
 
 	/**
+	 * Restore the latest .htaccess backup (ENTIRE FILE) with verification and NFD self-heal,
+	 * only if the file fails validation and the site returns a 5xx.
+	 *
+	 * See restore_from_backup() for the steps and the result.
+	 *
+	 * @since 1.0.0
+	 * @since 1.2.0 Also requires the 5xx; see force_restore_latest_backup() to waive it.
+	 *
+	 * @param Context    $context   Context snapshot.
+	 * @param Fragment[] $fragments Enabled NFD fragments used to recompose our block.
+	 * @param string     $version   Module version string for the NFD header.
+	 * @return array See restore_from_backup().
+	 */
+	public function restore_latest_backup_verified( $context, $fragments, $version ) {
+		return $this->restore_from_backup( $context, $fragments, $version, false );
+	}
+
+	/**
+	 * Operator override (CLI --force): restore a file that fails validation even if
+	 * the site isn't returning a 5xx. A valid file is never replaced, and backup
+	 * validation, the lock and the unchanged-file check still apply.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param Context    $context   Context snapshot.
+	 * @param Fragment[] $fragments Enabled NFD fragments used to recompose our block.
+	 * @param string     $version   Module version string for the NFD header.
+	 * @return array See restore_from_backup().
+	 */
+	public function force_restore_latest_backup( $context, $fragments, $version ) {
+		return $this->restore_from_backup( $context, $fragments, $version, true );
+	}
+
+	/**
 	 * Restore the latest .htaccess backup (ENTIRE FILE) with verification and NFD self-heal.
 	 *
 	 * Steps:
@@ -329,7 +363,7 @@ class Scanner {
 	 *  - Validate the restored full file.
 	 *  - Re-scan the NFD block and remediate it if needed.
 	 *
-	 * @since 1.0.0
+	 * @since 1.2.0
 	 *
 	 * @param Context    $context   Context snapshot.
 	 * @param Fragment[] $fragments Enabled NFD fragments used to recompose our block.
@@ -347,7 +381,7 @@ class Scanner {
 	 *   @type array    precheck           Diagnose() result prior to restore attempt.
 	 * }
 	 */
-	public function restore_latest_backup_verified( $context, $fragments, $version, $force = false ) {
+	protected function restore_from_backup( $context, $fragments, $version, $force ) {
 		$result = array(
 			'restored'         => false,
 			'restored_backup'  => '',

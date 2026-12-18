@@ -333,7 +333,9 @@ class CLI {
 		$fragments = $this->get_enabled_fragments( $context );
 
 		$force  = ! empty( $assoc_args['force'] );
-		$report = (array) $this->scanner->restore_latest_backup_verified( $context, $fragments, $version, $force );
+		$report = (array) ( $force
+			? $this->scanner->force_restore_latest_backup( $context, $fragments, $version )
+			: $this->scanner->restore_latest_backup_verified( $context, $fragments, $version ) );
 
 		$rows = array(
 			array(

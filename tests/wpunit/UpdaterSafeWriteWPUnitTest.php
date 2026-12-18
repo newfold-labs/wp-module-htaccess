@@ -310,7 +310,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->put( $this->backup_path(), self::GOOD );
 		$this->put( $this->path, '' );
 
-		$this->assertTrue( $this->updater()->call( 'refresh_single_backup', $this->path, '' ) );
+		$this->assertTrue( $this->updater()->call( 'refresh_backup_with', $this->path, '' ) );
 		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
 	}
 
@@ -836,7 +836,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->put( $this->path, $flagged );
 		$this->put( $this->backup_path(), self::GOOD );
 
-		$result = $this->scanner( null, 200 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+		$result = $this->scanner( null, 200 )->force_restore_latest_backup( $this->context( 'https://example.com' ), array(), '1.1.1' );
 
 		$this->assertTrue( $result['restored'] );
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
@@ -852,7 +852,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->put( $this->path, $flagged );
 		$this->put( $this->backup_path(), substr( self::GOOD, 0, 60 ) );
 
-		$result = $this->scanner( null, 0 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+		$result = $this->scanner( null, 0 )->force_restore_latest_backup( $this->context( 'https://example.com' ), array(), '1.1.1' );
 
 		$this->assertFalse( $result['restored'] );
 		$this->assertSame( $flagged, $this->get( $this->path ) );
@@ -1296,7 +1296,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		wp_delete_file( $this->path );
 		$this->put( $this->backup_path(), self::GOOD );
 
-		$result = $this->scanner( null, 0 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+		$result = $this->scanner( null, 0 )->force_restore_latest_backup( $this->context( 'https://example.com' ), array(), '1.1.1' );
 
 		// diagnose() hashes the empty read of a missing file, so the unchanged-file check passes.
 		$this->assertSame( hash( 'sha256', '' ), $result['precheck']['file_sha256'] );
@@ -1473,7 +1473,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 
 		list( $result, $reasons ) = $this->collect_refusals(
 			function () use ( $failing ) {
-				return $this->scanner( null, 500, $failing )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+				return $this->scanner( null, 500, $failing )->force_restore_latest_backup( $this->context( 'https://example.com' ), array(), '1.1.1' );
 			}
 		);
 
@@ -1764,7 +1764,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		chmod( $this->path, 0644 );
 		$this->put( $this->path, $broken );
 		chmod( $this->path, 0444 );
-		$result = $this->scanner( null, 500, $as_root )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+		$result = $this->scanner( null, 500, $as_root )->force_restore_latest_backup( $this->context( 'https://example.com' ), array(), '1.1.1' );
 		$this->assertFalse( $result['restored'] );
 		$this->assertContains( '.htaccess is read-only; not restoring.', $result['full_file_issues'] );
 		$this->assertSame( $broken, $this->get( $this->path ) );
@@ -1830,13 +1830,13 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		};
 		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
 
-		$result = $this->scanner( null, 500, $says_no )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+		$result = $this->scanner( null, 500, $says_no )->force_restore_latest_backup( $this->context( 'https://example.com' ), array(), '1.1.1' );
 		$this->assertFalse( $result['restored'] );
 		$this->assertContains( '.htaccess is read-only; not restoring.', $result['full_file_issues'] );
 		$this->assertSame( $broken, $this->get( $this->path ) );
 
 		wp_delete_file( $this->path );
-		$result = $this->scanner( null, 500, $says_no )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+		$result = $this->scanner( null, 500, $says_no )->force_restore_latest_backup( $this->context( 'https://example.com' ), array(), '1.1.1' );
 		$this->assertFalse( $result['restored'] );
 		$this->assertContains( 'Cannot create .htaccess (its folder is not writable); not restoring.', $result['full_file_issues'] );
 		$this->assertFileDoesNotExist( $this->path );

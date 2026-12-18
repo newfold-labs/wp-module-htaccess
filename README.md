@@ -42,7 +42,7 @@ A module for managing `.htaccess` rules in WordPress through a unified fragment-
   - `diagnose()`: validates the whole file and performs an HTTP HEAD request to detect 500s.  
   - `scan()`: inspects only the NFD block and verifies checksum.  
   - `remediate()`: re‑applies the canonical NFD block if drift is detected.  
-  - `restore_latest_backup_verified()`: when the file fails validation and the site returns a 5xx, restores the validated backup and re‑applies the NFD block.  
+  - `restore_latest_backup_verified()`: when the file fails validation and the site returns a 5xx, restores the validated backup and re‑applies the NFD block. `force_restore_latest_backup()` does the same without requiring the 5xx (CLI `--force`).  
   Can be run periodically via cron.
 
 - **Backups**  

@@ -151,7 +151,7 @@ class Updater {
 		// Skip the shortcut while a pending-write note exists: the locked path
 		// must decide whether an earlier write finished.
 		$note    = $this->get_pending_note_path( $path );
-		$preview = file_exists( $note ) ? '' : $this->read_file( $path, $deadline );
+		$preview = file_exists( $note ) ? '' : $this->read_file_locked( $path, $deadline );
 		// A note can appear while the shared-lock read waits: check again.
 		clearstatcache( true, $note );
 		if ( '' !== $preview && file_exists( $note ) ) {
@@ -219,7 +219,7 @@ class Updater {
 			return true;
 		}
 
-		if ( ! $this->refresh_single_backup( $path, $current_raw, true ) ) {
+		if ( ! $this->refresh_backup_with( $path, $current_raw, true ) ) {
 			$this->release_lock( $fp );
 			$this->last_error = 'Could not refresh the backup; .htaccess was not changed.';
 			return false;
@@ -332,7 +332,7 @@ class Updater {
 			}
 
 			// Run patch cleanup/reapply with current enabled fragments
-			$txt = $this->apply_fragment_patches( $txt, $patches );
+			$txt = $this->apply_patches( $txt, $patches );
 
 			$txt = Text::collapse_excess_blanks( $txt );
 			$txt = Text::ensure_single_trailing_newline( $txt );
@@ -353,7 +353,7 @@ class Updater {
 		$final = $this->inject_or_replace_managed_block( $after_mig['text'], $lines );
 
 		// Apply fragment patches now (operate on the full file text).
-		$final = $this->apply_fragment_patches( $final, $patches );
+		$final = $this->apply_patches( $final, $patches );
 
 		// Normalize once for a clean compare
 		$final_norm   = Text::normalize_lf( (string) $final, false );
@@ -416,16 +416,33 @@ class Updater {
 	/**
 	 * Apply regex patches provided by fragments (optional patches()).
 	 *
-	 * Pure text work: the patches are collected beforehand by collect_fragment_patches().
+	 * No longer called by this class, which collects the patches before taking
+	 * the lock and applies them with apply_patches(); kept with its 1.1.0
+	 * signature so existing subclasses stay compatible.
 	 *
 	 * @since 1.0.0
-	 * @since 1.2.0 Takes collected patches instead of fragments and a context.
+	 *
+	 * @param string     $full_text Complete .htaccess text (LF normalized preferred).
+	 * @param Fragment[] $fragments Enabled fragments.
+	 * @param mixed      $context   Optional context.
+	 * @return string
+	 */
+	protected function apply_fragment_patches( $full_text, $fragments, $context ) {
+		return $this->apply_patches( $full_text, $this->collect_fragment_patches( $fragments, $context ) );
+	}
+
+	/**
+	 * Apply regex patches collected beforehand by collect_fragment_patches().
+	 *
+	 * Pure text work: no plugin code runs here, so it is safe under the lock.
+	 *
+	 * @since 1.2.0
 	 *
 	 * @param string  $full_text Complete .htaccess text (LF normalized preferred).
 	 * @param array[] $patches   Patches from collect_fragment_patches().
 	 * @return string
 	 */
-	protected function apply_fragment_patches( $full_text, $patches ) {
+	protected function apply_patches( $full_text, $patches ) {
 		$text = (string) $full_text;
 
 		// Normalize to LF so anchors behave.
@@ -641,13 +658,26 @@ class Updater {
 	 * we can roll back the last change.
 	 *
 	 * @since 1.0.0
+	 * @since 1.2.0 Only replaces the backup with contents that validate; never with an empty file.
+	 *
+	 * @param string $path Htaccess file path.
+	 * @return bool True if the backup is up to date (or was kept), false on failure.
+	 */
+	protected function refresh_single_backup( $path ) {
+		return $this->refresh_backup_with( $path );
+	}
+
+	/**
+	 * Refresh the single backup from contents the caller already holds.
+	 *
+	 * @since 1.2.0
 	 *
 	 * @param string      $path      Htaccess file path.
 	 * @param string|null $current   Contents already read under the lock. Read from disk when null.
 	 * @param bool        $validated Whether $current already passed is_safe_base().
 	 * @return bool True if the backup is up to date (or was kept), false on failure.
 	 */
-	protected function refresh_single_backup( $path, $current = null, $validated = false ) {
+	protected function refresh_backup_with( $path, $current = null, $validated = false ) {
 		$backup = $this->get_backup_path( $path );
 
 		if ( null === $current ) {
@@ -675,15 +705,14 @@ class Updater {
 	 * Restore the backup over the current .htaccess.
 	 *
 	 * @since 1.0.0
-	 * @since 1.2.0 Validates the backup; with $expected, restores only if the file still holds it.
+	 * @since 1.2.0 Validates the backup and writes it in place under the lock.
 	 *              No longer used by apply_managed_block(), which rolls back to its in-memory
 	 *              pre-write snapshot; kept for subclasses and callers.
 	 *
-	 * @param string      $path     Htaccess file path.
-	 * @param string|null $expected Restore only if the file currently holds exactly this (what we wrote).
+	 * @param string $path Htaccess file path.
 	 * @return bool True on success, false otherwise.
 	 */
-	protected function restore_backup( $path, $expected = null ) {
+	protected function restore_backup( $path ) {
 		$this->last_error = '';
 		$backup           = $this->get_backup_path( $path );
 		if ( ! is_readable( $backup ) ) {
@@ -700,14 +729,7 @@ class Updater {
 			return false;
 		}
 
-		$guard = null;
-		if ( null !== $expected ) {
-			$guard = static function ( $current ) use ( $expected ) {
-				return $current === $expected;
-			};
-		}
-
-		return $this->write_locked( $path, $buf, $guard );
+		return $this->write_locked( $path, $buf );
 	}
 
 	/**
@@ -726,12 +748,25 @@ class Updater {
 	 * Read a file's contents safely. Returns empty string on failure.
 	 *
 	 * @since 1.0.0
+	 * @since 1.2.0 Reads under a shared lock (see read_file_locked()).
+	 *
+	 * @param string $path File path.
+	 * @return string
+	 */
+	protected function read_file( $path ) {
+		return $this->read_file_locked( $path );
+	}
+
+	/**
+	 * Read a file's contents under a shared lock. Returns empty string on failure.
+	 *
+	 * @since 1.2.0
 	 *
 	 * @param string     $path     File path.
 	 * @param float|null $deadline Optional microtime() by which the lock must be taken.
 	 * @return string
 	 */
-	protected function read_file( $path, $deadline = null ) {
+	protected function read_file_locked( $path, $deadline = null ) {
 		$path = (string) $path;
 		if ( '' === $path || ! is_readable( $path ) ) {
 			return '';
@@ -1095,7 +1130,7 @@ class Updater {
 			// backup is never empty, so an empty read means it couldn't be read.
 			// The backup is read within the caller's lock budget, since .htaccess
 			// is locked while this runs.
-			$backup   = $this->read_file( $this->get_backup_path( $path ), $deadline );
+			$backup   = $this->read_file_locked( $this->get_backup_path( $path ), $deadline );
 			$finished = '' !== $backup && $backup === (string) $current;
 		}
 		if ( $finished ) {

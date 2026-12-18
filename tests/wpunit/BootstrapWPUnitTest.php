@@ -16,6 +16,8 @@ use NewfoldLabs\WP\ModuleLoader\Container;
  */
 class BootstrapWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase {
 
+	use RunsPhpScript;
+
 	/**
 	 * Api's static state (manager, registry) before the test, put back afterwards.
 	 *
@@ -102,38 +104,17 @@ class BootstrapWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase {
 	 * @return void
 	 */
 	public function test_the_constant_stops_the_module_from_booting() {
-		if ( ! function_exists( 'proc_open' ) ) {
-			$this->markTestSkipped( 'proc_open() is not available.' );
-		}
-		$script   = dirname( __DIR__ ) . '/_data/boot-with-constant.php';
-		$autoload = dirname( __DIR__, 2 ) . '/vendor/autoload.php';
-		// Notices (e.g. dev dependencies' deprecations) go to stderr, so stdout is only the JSON.
-		$cmd = escapeshellarg( PHP_BINARY ) . ' -d display_errors=stderr ' . escapeshellarg( $script ) . ' ' . escapeshellarg( $autoload );
+		$run = $this->run_php_script( 'boot-with-constant.php' );
 
-		// stderr goes to a file, so a chatty child can't fill a pipe we aren't reading yet.
-		$stderr_file = tempnam( get_temp_dir(), 'nfd-htaccess-boot' );
-		$pipes_spec  = array(
-			1 => array( 'pipe', 'w' ),
-			2 => array( 'file', $stderr_file, 'w' ),
-		);
-		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.system_calls_proc_open -- the constant needs a fresh PHP process.
-		$process = proc_open( $cmd, $pipes_spec, $pipes );
-		$this->assertIsResource( $process );
-		$stdout = stream_get_contents( $pipes[1] );
-		fclose( $pipes[1] ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- closing a proc_open() pipe.
-		$exit   = proc_close( $process );
-		$stderr = (string) file_get_contents( $stderr_file ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- reading a local temp file.
-		wp_delete_file( $stderr_file );
-
-		$this->assertSame( 0, $exit, (string) $stderr );
+		$this->assertSame( 0, $run['exit'], $run['stderr'] );
 		$this->assertSame(
 			array(
 				'registered'     => 1,
 				'callback_ran'   => true,
 				'manager_booted' => false,
 			),
-			json_decode( (string) $stdout, true ),
-			(string) $stderr
+			json_decode( $run['stdout'], true ),
+			$run['stderr']
 		);
 	}
 
