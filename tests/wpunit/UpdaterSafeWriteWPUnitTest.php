@@ -2888,7 +2888,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$root = $this->step_recording_updater( true );
 
 		$this->assertFalse( $root->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
-		$this->assertSame( ".htaccess is a symlink, which is not followed when running as root; run this as the site's user.", $root->get_last_error() );
+		$this->assertSame( ".htaccess is a symlink, which is not followed when running as root (or as a user PHP can't identify); run this as the site's user.", $root->get_last_error() );
 		$this->assertFalse( $root->write_locked( $this->path, "# BEGIN Other\n# END Other\n" ) );
 		// Nothing read, so the backup is kept as it is (here: none).
 		$root->call( 'refresh_single_backup', $this->path );
@@ -2909,7 +2909,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	public function test_a_note_that_cannot_be_synced_stops_the_write() {
 		$failures = array(
 			'Could not record the pending write; .htaccess was not changed.' => array( 'fail_sync' => array( '.htaccess.nfd-pending.tmp' ) ),
-			"Could not sync the pending-write note's folder to disk (the filesystem may not support it); .htaccess was not changed." => array( 'fail_folder_sync' => true ),
+			"Could not sync the pending-write note's folder to disk (the folder can't be opened for reading, or the filesystem doesn't support it); .htaccess was not changed." => array( 'fail_folder_sync' => true ),
 		);
 		foreach ( array( self::GOOD, '' ) as $start ) {
 			foreach ( $failures as $reason => $options ) {
@@ -2956,5 +2956,141 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 
 		$this->assertTrue( $updater->call( 'refresh_backup_with', $this->path ) );
 		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
+	}
+
+	/**
+	 * Updater reporting a given effective user ID (null: can't be told).
+	 *
+	 * @param int|null $uid Effective user ID.
+	 * @return Updater
+	 */
+	private function uid_updater( $uid ) {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		return new class( $this->path, $uid ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+
+			/**
+			 * Effective user ID to report.
+			 *
+			 * @var int|null
+			 */
+			private $uid;
+			public function __construct( $test_path, $uid ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+				$this->uid       = $uid;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function scan_for_issues() {
+				return false;
+			}
+			protected function effective_uid() {
+				return $this->uid;
+			}
+			protected function change_owner( $file, $uid, $gid ) {
+				// Not really root: nothing to hand over.
+			}
+			public function call( $method, ...$args ) {
+				return $this->$method( ...$args );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+	}
+
+	/**
+	 * When PHP can't tell which user it runs as (no posix extension, no
+	 * /proc), a symlinked .htaccess is treated as it is for root: not
+	 * followed. A known non-root user still follows it.
+	 *
+	 * @return void
+	 */
+	public function test_an_unknown_user_does_not_follow_a_symlinked_htaccess() {
+		if ( '\\' === DIRECTORY_SEPARATOR ) {
+			$this->markTestSkipped( 'Windows: no root, and the user is never treated as unknown.' );
+		}
+		$target = dirname( $this->path ) . '/target';
+		$this->put( $target, self::GOOD );
+		wp_delete_file( $this->path );
+		symlink( $target, $this->path );
+
+		$unknown = $this->uid_updater( null );
+		$this->assertTrue( $unknown->call( 'might_run_as_root' ) );
+		$this->assertFalse( $unknown->call( 'running_as_root' ) );
+		$this->assertFalse( $unknown->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( self::GOOD, $this->get( $target ) );
+
+		// Nor a symlinked backup or pending note.
+		symlink( $target, $this->backup_path() );
+		symlink( $target, $this->path . '.nfd-pending' );
+		$this->assertSame( '', $unknown->read_backup_file( $this->backup_path() ) );
+		$this->assertFalse( $unknown->call( 'read_pending_note', $this->path . '.nfd-pending' ) );
+		unlink( $this->backup_path() ); // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- removing a test symlink.
+		unlink( $this->path . '.nfd-pending' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- removing a test symlink.
+
+		$user = $this->uid_updater( 1000 );
+		$this->assertFalse( $user->call( 'might_run_as_root' ) );
+		$this->assertTrue( $user->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $target ) );
+	}
+
+	/**
+	 * Without the posix extension, the effective user ID is read from
+	 * /proc/self/status (the second "Uid:" field).
+	 *
+	 * @return void
+	 */
+	public function test_the_effective_uid_is_parsed_from_proc_status() {
+		$updater = $this->uid_updater( null );
+		$status  = "Name:\tphp\nUmask:\t0022\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n";
+
+		$this->assertSame( 0, $updater->call( 'effective_uid_from_status', $status ) );
+		$this->assertSame( 1000, $updater->call( 'effective_uid_from_status', str_replace( "1000\t0\t0\t0", "0\t1000\t1000\t1000", $status ) ) );
+		$this->assertNull( $updater->call( 'effective_uid_from_status', "Name:\tphp\n" ) );
+		$this->assertTrue( $this->uid_updater( 0 )->call( 'running_as_root' ) );
+	}
+
+	/**
+	 * Without the posix extension the effective user is still found (from
+	 * /proc on Linux, else a temporary file's owner), and matches what posix reports.
+	 *
+	 * @return void
+	 */
+	public function test_the_effective_uid_is_found_without_posix() {
+		if ( ! function_exists( 'posix_geteuid' ) || '\\' === DIRECTORY_SEPARATOR ) {
+			$this->markTestSkipped( 'Needs posix to compare against.' );
+		}
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- exposes protected methods
+		$updater = new class() extends Updater {
+			public function call( $method, ...$args ) {
+				return $this->$method( ...$args );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertSame( posix_geteuid(), $updater->call( 'effective_uid_without_posix' ) );
+		$this->assertSame( posix_geteuid(), $updater->call( 'effective_uid' ) );
+	}
+
+	/**
+	 * A folder that can't be opened to sync it counts as a failed sync, not
+	 * as a platform that can't sync.
+	 *
+	 * @return void
+	 */
+	public function test_a_folder_that_cannot_be_opened_fails_the_sync() {
+		$result = $this->uid_updater( 1000 )->call( 'sync_folder', $this->dir . '/missing-folder' );
+		if ( function_exists( 'fsync' ) && '\\' !== DIRECTORY_SEPARATOR ) {
+			$this->assertFalse( $result );
+			$this->assertTrue( $this->uid_updater( 1000 )->call( 'sync_folder', $this->dir ) );
+		} else {
+			$this->assertNull( $result );
+		}
 	}
 }

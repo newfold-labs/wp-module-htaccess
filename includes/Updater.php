@@ -43,7 +43,7 @@ class Updater {
 	 *
 	 * @var string
 	 */
-	private const ROOT_LINK_ERROR = '.htaccess is a symlink, which is not followed when running as root; run this as the site\'s user.';
+	private const ROOT_LINK_ERROR = '.htaccess is a symlink, which is not followed when running as root (or as a user PHP can\'t identify); run this as the site\'s user.';
 
 	/**
 	 * Marker label used to bracket our managed section.
@@ -60,6 +60,13 @@ class Updater {
 	 * @var float
 	 */
 	protected $lock_timeout = 3.0;
+
+	/**
+	 * Effective user ID found without the posix extension (false until looked up).
+	 *
+	 * @var int|null|false
+	 */
+	private $fallback_uid = false;
 
 	/**
 	 * Validator reused for whole-file checks.
@@ -820,7 +827,7 @@ class Updater {
 		// As root, a symlink planted by the site's user (who owns the folder)
 		// could point at a file that user can't read; a restore or a backup
 		// would then copy it into a file they own.
-		if ( $no_link && $this->running_as_root() && ! $this->opened_path_itself( $fp, $path ) ) {
+		if ( $no_link && $this->might_run_as_root() && ! $this->opened_path_itself( $fp, $path ) ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			return '';
@@ -903,7 +910,7 @@ class Updater {
 		// A file just created must be the path itself. As root, an existing
 		// one must be too: through a symlink, root would read its target into
 		// the site user's backup and write the block into it.
-		if ( ( ! $existed || $this->running_as_root() ) && ! $this->opened_path_itself( $fp, $path ) ) {
+		if ( ( ! $existed || $this->might_run_as_root() ) && ! $this->opened_path_itself( $fp, $path ) ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			$this->leave_module_lock();
@@ -1260,7 +1267,7 @@ class Updater {
 			return false;
 		}
 		if ( false === $this->sync_folder( dirname( $note ) ) ) {
-			$this->last_error = 'Could not sync the pending-write note\'s folder to disk (the filesystem may not support it); .htaccess was not changed.';
+			$this->last_error = 'Could not sync the pending-write note\'s folder to disk (the folder can\'t be opened for reading, or the filesystem doesn\'t support it); .htaccess was not changed.';
 			return false;
 		}
 		return true;
@@ -1306,7 +1313,7 @@ class Updater {
 		if ( false === $fp ) {
 			return false;
 		}
-		$text = ( $this->running_as_root() && ! $this->opened_path_itself( $fp, $note ) ) ? false : stream_get_contents( $fp );
+		$text = ( $this->might_run_as_root() && ! $this->opened_path_itself( $fp, $note ) ) ? false : stream_get_contents( $fp );
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 		fclose( $fp );
 		return $text;
@@ -1606,14 +1613,92 @@ class Updater {
 	}
 
 	/**
-	 * Whether this process runs as root.
+	 * Whether this process is known to run as root.
 	 *
 	 * @since 1.2.0
 	 *
 	 * @return bool
 	 */
 	protected function running_as_root() {
-		return function_exists( 'posix_geteuid' ) && 0 === posix_geteuid();
+		return 0 === $this->effective_uid();
+	}
+
+	/**
+	 * Whether this process may run as root: it does, or its user can't be
+	 * told (see effective_uid()). Symlinks in the site's folder are then
+	 * treated as untrusted, the same as for root.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return bool
+	 */
+	protected function might_run_as_root() {
+		return $this->running_as_root() || ( null === $this->effective_uid() && '\\' !== DIRECTORY_SEPARATOR );
+	}
+
+	/**
+	 * The effective user ID of this process, or null if it can't be told.
+	 *
+	 * Uses the posix extension (hosts may disable it), else /proc/self/status
+	 * on Linux, else the owner of a new temporary file. Windows has no root.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return int|null
+	 */
+	protected function effective_uid() {
+		if ( function_exists( 'posix_geteuid' ) ) {
+			return posix_geteuid();
+		}
+		if ( '\\' === DIRECTORY_SEPARATOR ) {
+			return null;
+		}
+		if ( false === $this->fallback_uid ) {
+			$this->fallback_uid = $this->effective_uid_without_posix();
+		}
+		return $this->fallback_uid;
+	}
+
+	/**
+	 * The effective user ID found without the posix extension, or null.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return int|null
+	 */
+	protected function effective_uid_without_posix() {
+		// /proc first: a temporary file's owner can be remapped (e.g. root
+		// squashed on an NFS temp folder). Silenced: open_basedir or a missing
+		// /proc must not raise a warning.
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- small local status file.
+		$status = @file_get_contents( '/proc/self/status' );
+		$uid    = is_string( $status ) ? $this->effective_uid_from_status( $status ) : null;
+		if ( null !== $uid ) {
+			return $uid;
+		}
+		// Elsewhere (macOS, BSD, or /proc outside open_basedir): a new file
+		// belongs to the effective user.
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		$fp = @tmpfile();
+		if ( false === $fp ) {
+			return null;
+		}
+		$stat = fstat( $fp );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $fp );
+		return is_array( $stat ) ? (int) $stat['uid'] : null;
+	}
+
+	/**
+	 * The effective user ID in a /proc/<pid>/status text ("Uid: real effective saved fs").
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $status Status text.
+	 * @return int|null
+	 */
+	protected function effective_uid_from_status( $status ) {
+		return preg_match( '/^Uid:\s+\d+\s+(\d+)/m', (string) $status, $m ) ? (int) $m[1] : null;
 	}
 
 	/**
@@ -1907,7 +1992,7 @@ class Updater {
 	 * @since 1.2.0
 	 *
 	 * @param string $dir Folder.
-	 * @return bool|null Whether it synced; null when PHP or the platform can't.
+	 * @return bool|null Whether it synced; null when PHP (before 8.1) or the platform (Windows) can't.
 	 */
 	protected function sync_folder( $dir ) {
 		if ( ! function_exists( 'fsync' ) || '\\' === DIRECTORY_SEPARATOR ) {
@@ -1916,7 +2001,8 @@ class Updater {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- a folder handle, only to fsync it.
 		$dh = @fopen( (string) $dir, 'r' );
 		if ( false === $dh ) {
-			return null;
+			// PHP can open a folder here, so this is a failure, not "unsupported".
+			return false;
 		}
 		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a failure is reported to the caller.
 		$synced = @fsync( $dh );

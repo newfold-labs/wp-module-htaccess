@@ -31,7 +31,7 @@ if ( ! class_exists( '\WP_CLI' ) ) {
  * - Scan and self-heal ONLY the NFD-managed block (idempotent)
  * - Emergency restore from timestamped backups of the ENTIRE file
  *
- * Subcommands include: status, diagnose, scan, apply, remediate, restore, list-backups.
+ * Subcommands include: status, diagnose, scan, apply, remediate, restore, list_backups.
  */
 class CLI {
 
@@ -389,7 +389,7 @@ class CLI {
 	 *
 	 * ## EXAMPLES
 	 *
-	 *     $ wp newfold htaccess list-backups
+	 *     $ wp newfold htaccess list_backups
 	 *
 	 * @param array $args       Positional arguments. Unused.
 	 * @param array $assoc_args Associative arguments. Unused.
