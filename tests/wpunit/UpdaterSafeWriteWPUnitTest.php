@@ -1924,4 +1924,66 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			$this->assertSame( self::GOOD, $this->get( $this->path ), $case );
 		}
 	}
+
+	/**
+	 * A file made read-only while the update waits for its lock is left alone,
+	 * for apply and restore writes, also when PHP runs as root.
+	 *
+	 * @return void
+	 */
+	public function test_a_file_made_read_only_while_waiting_for_the_lock_is_left_alone() {
+		$cases = array(
+			'as the file owner' => false,
+			'as root'           => true,
+		);
+		foreach ( $cases as $case => $as_root ) {
+			// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+			$updater = new class( $this->path, $as_root ) extends Updater {
+				/**
+				 * Test file.
+				 *
+				 * @var string
+				 */
+				private $test_path;
+
+				/**
+				 * Whether to act as root (is_writable() says yes to anything).
+				 *
+				 * @var bool
+				 */
+				private $as_root;
+				public function __construct( $test_path, $as_root ) {
+					parent::__construct();
+					$this->test_path = $test_path;
+					$this->as_root   = $as_root;
+				}
+				protected function get_htaccess_path() {
+					return $this->test_path;
+				}
+				protected function process_can_write( $path ) {
+					return $this->as_root ? true : parent::process_can_write( $path );
+				}
+				protected function acquire_lock( $fp, $operation, $deadline = null ) {
+					// The owner runs chmod 444 while we wait for the .htaccess lock.
+					if ( LOCK_EX === $operation && stream_get_meta_data( $fp )['uri'] === $this->test_path ) {
+						chmod( $this->test_path, 0444 );
+					}
+					return parent::acquire_lock( $fp, $operation, $deadline );
+				}
+			};
+			// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+			chmod( $this->path, 0644 );
+			$this->put( $this->path, self::GOOD );
+
+			$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ), $case );
+			$this->assertSame( '.htaccess is not writable (read-only?); left as it is.', $updater->get_last_error(), $case );
+			$this->assertSame( self::GOOD, $this->get( $this->path ), $case );
+
+			chmod( $this->path, 0644 );
+			$this->assertFalse( $updater->write_locked( $this->path, self::GOOD . "# extra\n" ), $case );
+			$this->assertSame( self::GOOD, $this->get( $this->path ), $case );
+			$this->assertFileDoesNotExist( $this->path . '.nfd-pending', $case );
+		}
+	}
 }

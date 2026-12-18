@@ -18,6 +18,13 @@ namespace NewfoldLabs\WP\Module\Htaccess;
 class Updater {
 
 	/**
+	 * Reason given when .htaccess is left alone because it is read-only.
+	 *
+	 * @var string
+	 */
+	private const READ_ONLY_ERROR = '.htaccess is not writable (read-only?); left as it is.';
+
+	/**
 	 * Marker label used to bracket our managed section.
 	 *
 	 * @var string
@@ -775,7 +782,7 @@ class Updater {
 	protected function open_locked( $path, $deadline = null, $create = false ) {
 		$path = (string) $path;
 		if ( '' === $path || ! $this->is_path_writable( $path ) ) {
-			$this->last_error = '.htaccess is not writable (read-only?); left as it is.';
+			$this->last_error = self::READ_ONLY_ERROR;
 			return false;
 		}
 		// Serialize this module's own updates on a lock file nobody renames, so the
@@ -810,6 +817,14 @@ class Updater {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			$this->leave_module_lock();
+			return false;
+		}
+		// The owner may have made the file read-only while we waited for the
+		// locks (a chmod doesn't take them), so check again before any write.
+		clearstatcache( true, $path );
+		if ( ! $this->is_path_writable( $path ) ) {
+			$this->release_lock( $fp );
+			$this->last_error = self::READ_ONLY_ERROR;
 			return false;
 		}
 		return $fp;
