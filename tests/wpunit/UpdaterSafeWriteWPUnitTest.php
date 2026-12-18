@@ -2098,4 +2098,49 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertContains( 'Backup is empty or invalid; not restoring.', $result['full_file_issues'] );
 		$this->assertSame( $broken, $this->get( $this->path ) );
 	}
+
+	/**
+	 * A forced restore of a missing .htaccess that can't take the file's lock
+	 * leaves an empty .htaccess (opening it for the lock creates it). It isn't
+	 * deleted: whoever holds the lock may be writing it. To Apache an empty
+	 * .htaccess is the same as none.
+	 *
+	 * @return void
+	 */
+	public function test_a_failed_restore_of_a_missing_file_leaves_an_empty_file() {
+		wp_delete_file( $this->path );
+		$this->put( $this->backup_path(), self::GOOD );
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function acquire_lock( $fp, $operation, $deadline = null ) {
+				// Another writer holds the new file's lock until we time out.
+				if ( stream_get_meta_data( $fp )['uri'] === $this->test_path ) {
+					return false;
+				}
+				return parent::acquire_lock( $fp, $operation, $deadline );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$result = $this->scanner( null, 0, $updater )->force_restore_latest_backup( $this->context( 'https://example.com' ), array(), '1.1.1' );
+
+		$this->assertFalse( $result['restored'] );
+		$this->assertStringContainsString( 'Timed out waiting for the .htaccess lock', implode( ' ', $result['full_file_issues'] ) );
+		$this->assertFileExists( $this->path );
+		$this->assertSame( '', $this->get( $this->path ) );
+		$this->assertFileDoesNotExist( $this->path . '.nfd-pending' );
+	}
 }
