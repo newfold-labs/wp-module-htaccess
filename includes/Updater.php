@@ -39,6 +39,13 @@ class Updater {
 	private const DANGLING_LINK_ERROR = '.htaccess is a symlink to a missing file; not creating it.';
 
 	/**
+	 * Reason given when, running as root, .htaccess is a symlink.
+	 *
+	 * @var string
+	 */
+	private const ROOT_LINK_ERROR = '.htaccess is a symlink, which is not followed when running as root; run this as the site\'s user.';
+
+	/**
 	 * Marker label used to bracket our managed section.
 	 *
 	 * @var string
@@ -165,7 +172,7 @@ class Updater {
 		// Skip the shortcut while a pending-write note exists: the locked path
 		// must decide whether an earlier write finished.
 		$note    = $this->get_pending_note_path( $path );
-		$preview = file_exists( $note ) ? '' : $this->read_file_locked( $path, $deadline );
+		$preview = file_exists( $note ) ? '' : $this->read_file_locked( $path, $deadline, true );
 		// A note can appear while the shared-lock read waits: check again.
 		clearstatcache( true, $note );
 		if ( '' !== $preview && file_exists( $note ) ) {
@@ -679,6 +686,7 @@ class Updater {
 	 *
 	 * @since 1.0.0
 	 * @since 1.2.0 Only replaces the backup with contents that validate; never with an empty file.
+	 *              Reads .htaccess with read_file_locked(), so a read_file() override no longer applies.
 	 *
 	 * @param string $path Htaccess file path.
 	 * @return bool True if the backup is up to date (or was kept), false on failure.
@@ -701,7 +709,9 @@ class Updater {
 		$backup = $this->get_backup_path( $path );
 
 		if ( null === $current ) {
-			$current = $this->read_file( $path );
+			// Not read_file() (a subclass may override it with a plain read): a
+			// full locked read that, as root, won't follow a symlink.
+			$current = $this->read_file_locked( $path, null, true );
 		}
 
 		// An empty file has nothing worth keeping: leave the existing backup
@@ -727,7 +737,8 @@ class Updater {
 	 * @since 1.0.0
 	 * @since 1.2.0 Validates the backup and writes it in place under the lock.
 	 *              No longer used by apply_managed_block(), which rolls back to its in-memory
-	 *              pre-write snapshot; kept for subclasses and callers.
+	 *              pre-write snapshot; kept for subclasses and callers. Reads the backup with
+	 *              read_backup_file(), so a read_file() override no longer applies here.
 	 *
 	 * @param string $path Htaccess file path.
 	 * @return bool True on success, false otherwise.
@@ -740,7 +751,9 @@ class Updater {
 			$this->report_refusal();
 			return false;
 		}
-		$buf = $this->read_file( $backup );
+		// Not read_file() (a subclass may override it with a plain read): a
+		// full locked read that, as root, won't follow a symlink.
+		$buf = $this->read_backup_file( $backup );
 
 		// Never restore an empty or invalid backup over the live file.
 		if ( ! $this->is_restorable_backup( $buf ) ) {
@@ -787,11 +800,11 @@ class Updater {
 	 *
 	 * @param string     $path      File path.
 	 * @param float|null $deadline  Optional microtime() by which the lock must be taken.
-	 * @param bool       $own_file  The path is one of the module's own files (the backup):
-	 *                              as root, refuse to read it through a symlink.
+	 * @param bool       $no_link   As root, don't read the file through a symlink (the
+	 *                              site's user owns the folder and could point it anywhere).
 	 * @return string
 	 */
-	protected function read_file_locked( $path, $deadline = null, $own_file = false ) {
+	protected function read_file_locked( $path, $deadline = null, $no_link = false ) {
 		$path = (string) $path;
 		if ( '' === $path || ! is_readable( $path ) ) {
 			return '';
@@ -804,11 +817,10 @@ class Updater {
 		if ( false === $fp ) {
 			return '';
 		}
-		// The module only ever creates its backup as a regular file. As root,
-		// a symlink there (planted by the site's user, who owns the folder)
-		// could point at a file that user can't read, and a restore would copy
-		// it into their .htaccess.
-		if ( $own_file && $this->running_as_root() && ! $this->opened_path_itself( $fp, $path ) ) {
+		// As root, a symlink planted by the site's user (who owns the folder)
+		// could point at a file that user can't read; a restore or a backup
+		// would then copy it into a file they own.
+		if ( $no_link && $this->running_as_root() && ! $this->opened_path_itself( $fp, $path ) ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			return '';
@@ -888,14 +900,17 @@ class Updater {
 			$this->last_error = 'Could not open .htaccess for writing.';
 			return false;
 		}
+		// A file just created must be the path itself. As root, an existing
+		// one must be too: through a symlink, root would read its target into
+		// the site user's backup and write the block into it.
+		if ( ( ! $existed || $this->running_as_root() ) && ! $this->opened_path_itself( $fp, $path ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			fclose( $fp );
+			$this->leave_module_lock();
+			$this->last_error = $existed ? self::ROOT_LINK_ERROR : self::DANGLING_LINK_ERROR;
+			return false;
+		}
 		if ( ! $existed ) {
-			if ( ! $this->opened_path_itself( $fp, $path ) ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-				fclose( $fp );
-				$this->leave_module_lock();
-				$this->last_error = self::DANGLING_LINK_ERROR;
-				return false;
-			}
 			$this->match_folder_owner( $path );
 		}
 		// Fail closed: if the lock times out, or the filesystem can't lock at all,
@@ -1128,8 +1143,10 @@ class Updater {
 			return false;
 		}
 
-		if ( ! $this->write_file_atomic( $note, hash( 'sha256', (string) $data ) ) ) {
-			$this->last_error = 'Could not record the pending write; .htaccess was not changed.';
+		if ( ! $this->record_pending_note( $note, hash( 'sha256', (string) $data ) ) ) {
+			// .htaccess wasn't touched, so a note that did land (e.g. only the
+			// folder sync failed) must not be left claiming it was.
+			$this->put_note_back( $note, $prior_note );
 			return false;
 		}
 
@@ -1164,10 +1181,8 @@ class Updater {
 		} elseif ( is_string( $now ) && (string) $previous === $now ) {
 			// Back to the pre-write file: restore the earlier note if there was
 			// one (that file may itself be an interrupted write), else clear it.
-			if ( null !== $prior_note ) {
-				$this->write_file_atomic( $note, $prior_note );
-			} elseif ( false !== $this->sync_handle( $fp ) ) {
-				$this->delete_quietly( $note );
+			if ( null !== $prior_note || false !== $this->sync_handle( $fp ) ) {
+				$this->put_note_back( $note, $prior_note );
 			}
 		}
 
@@ -1224,6 +1239,49 @@ class Updater {
 			$this->delete_quietly( $note );
 		}
 		return $finished;
+	}
+
+	/**
+	 * Write a pending-write note and make sure it is on disk (file and folder,
+	 * where PHP can sync them) before .htaccess is written.
+	 *
+	 * The folder sync also covers the backup, refreshed just before in the
+	 * same folder.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $note Note path.
+	 * @param string $text Note contents.
+	 * @return bool False (with last_error set) if it isn't known to be on disk.
+	 */
+	protected function record_pending_note( $note, $text ) {
+		if ( ! $this->write_file_atomic( $note, $text ) ) {
+			$this->last_error = 'Could not record the pending write; .htaccess was not changed.';
+			return false;
+		}
+		if ( false === $this->sync_folder( dirname( $note ) ) ) {
+			$this->last_error = 'Could not sync the pending-write note\'s folder to disk (the filesystem may not support it); .htaccess was not changed.';
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Put a pending-write note back as it was before this write: the earlier
+	 * note's contents, or no note.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string      $note       Note path.
+	 * @param string|null $prior_note Earlier contents, or null if there was none.
+	 * @return void
+	 */
+	protected function put_note_back( $note, $prior_note ) {
+		if ( null === $prior_note ) {
+			$this->delete_quietly( $note );
+		} elseif ( $this->read_pending_note( $note ) !== $prior_note ) {
+			$this->write_file_atomic( $note, $prior_note );
+		}
 	}
 
 	/**
@@ -1737,12 +1795,10 @@ class Updater {
 		$may_chmod = null !== $mode && ! $this->running_as_root() && $this->owns_folder_of( $fp, $tmp );
 		// Every step must succeed, and the tmp file must hold all of $data,
 		// before it may replace the target.
-		$flushed = fflush( $fp );
-		// Try to fsync for extra safety (ignored if not supported).
-		if ( $flushed ) {
-			$this->sync_handle( $fp );
-		}
-		$closed = fclose( $fp );
+		// Synced to disk where PHP can (8.1+): a sync that fails counts as a
+		// failed write, so nothing relies on a file that may not be on disk.
+		$flushed = fflush( $fp ) && false !== $this->sync_handle( $fp );
+		$closed  = fclose( $fp );
 		if ( ! $flushed || ! $closed || ! $this->is_complete_tmp_file( $tmp, (string) $data ) ) {
 			$this->delete_quietly( $tmp );
 			return false;
@@ -1763,9 +1819,6 @@ class Updater {
 		// copy-in-place fallback: a failed or short copy could damage the target.
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
 		if ( rename( $tmp, $path ) ) {
-			// Make the rename itself durable (e.g. the pending-write note must
-			// be on disk before .htaccess is written).
-			$this->sync_folder( dirname( $path ) );
 			return true;
 		}
 
@@ -1849,26 +1902,27 @@ class Updater {
 
 	/**
 	 * Flush a folder's entries (a rename into it) to disk, where PHP and the
-	 * platform allow it (PHP 8.1+, not Windows). Best effort.
+	 * platform allow it (PHP 8.1+, not Windows).
 	 *
 	 * @since 1.2.0
 	 *
 	 * @param string $dir Folder.
-	 * @return void
+	 * @return bool|null Whether it synced; null when PHP or the platform can't.
 	 */
 	protected function sync_folder( $dir ) {
 		if ( ! function_exists( 'fsync' ) || '\\' === DIRECTORY_SEPARATOR ) {
-			return;
+			return null;
 		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- a folder handle, only to fsync it.
 		$dh = @fopen( (string) $dir, 'r' );
 		if ( false === $dh ) {
-			return;
+			return null;
 		}
-		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- best effort; some filesystems refuse it.
-		@fsync( $dh );
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a failure is reported to the caller.
+		$synced = @fsync( $dh );
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 		fclose( $dh );
+		return $synced;
 	}
 
 	/**

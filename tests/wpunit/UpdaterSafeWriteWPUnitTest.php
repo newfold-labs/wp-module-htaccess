@@ -2468,7 +2468,9 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	 * @param callable|null $on_tmp   Called with the tmp path once it is written (before its mode is set).
 	 * @param bool|null     $sync_ok  What syncing the live file reports (null: really sync).
 	 * @param array         $options  'fail_write': the write fails and the previous contents are put back;
-	 *                                'foreign_folder': report the folder as another user's.
+	 *                                'foreign_folder': report the folder as another user's;
+	 *                                'fail_sync': tmp file names (e.g. '.htaccess.nfd-pending.tmp') whose sync fails;
+	 *                                'fail_folder_sync': syncing the folder fails.
 	 * @return Updater
 	 */
 	private function step_recording_updater( $root = false, $on_tmp = null, $sync_ok = null, $options = array() ) {
@@ -2555,12 +2557,20 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			}
 			protected function sync_handle( $fp ) {
 				$path          = stream_get_meta_data( $fp )['uri'];
-				$this->steps[] = 'sync ' . basename( preg_replace( '/\.tmp-.*$/', '.tmp', $path ) );
+				$name          = basename( preg_replace( '/\.tmp-.*$/', '.tmp', $path ) );
+				$this->steps[] = 'sync ' . $name;
+				if ( in_array( $name, $this->option_list( 'fail_sync' ), true ) ) {
+					return false;
+				}
 				return ( null === $this->sync_ok || '.htaccess' !== basename( $path ) ) ? parent::sync_handle( $fp ) : $this->sync_ok;
 			}
 			protected function sync_folder( $dir ) {
 				$this->steps[] = 'sync folder';
-				parent::sync_folder( $dir );
+				$synced        = parent::sync_folder( $dir );
+				return empty( $this->options['fail_folder_sync'] ) ? $synced : false;
+			}
+			private function option_list( $key ) {
+				return isset( $this->options[ $key ] ) ? (array) $this->options[ $key ] : array();
 			}
 			protected function delete_quietly( $file ) {
 				$this->steps[] = 'delete ' . basename( $file );
@@ -2711,6 +2721,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		symlink( $target, $this->backup_path() );
 
 		$this->assertSame( '', $this->step_recording_updater( true )->read_backup_file( $this->backup_path() ) );
+		$this->assertFalse( $this->step_recording_updater( true )->call( 'restore_backup', $this->path ) );
 		$this->assertSame( self::GOOD, $this->step_recording_updater( false )->read_backup_file( $this->backup_path() ) );
 
 		$this->put( $this->path, '' );
@@ -2860,5 +2871,90 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		// The file matches the backup, so the next run clears the note and writes.
 		$this->assertTrue( $this->step_recording_updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
 		$this->assertFileDoesNotExist( $this->path . '.nfd-pending' );
+	}
+
+	/**
+	 * As root, a .htaccess that is a symlink is neither read into the backup
+	 * nor written through: its target could be any file. Other users follow
+	 * it, as WordPress core does.
+	 *
+	 * @return void
+	 */
+	public function test_as_root_a_symlinked_htaccess_is_not_followed() {
+		$target = dirname( $this->path ) . '/target';
+		$this->put( $target, self::GOOD );
+		wp_delete_file( $this->path );
+		symlink( $target, $this->path );
+		$root = $this->step_recording_updater( true );
+
+		$this->assertFalse( $root->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( ".htaccess is a symlink, which is not followed when running as root; run this as the site's user.", $root->get_last_error() );
+		$this->assertFalse( $root->write_locked( $this->path, "# BEGIN Other\n# END Other\n" ) );
+		// Nothing read, so the backup is kept as it is (here: none).
+		$root->call( 'refresh_single_backup', $this->path );
+		$this->assertSame( self::GOOD, $this->get( $target ) );
+		$this->assertFileDoesNotExist( $this->backup_path() );
+
+		$this->assertTrue( $this->step_recording_updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $target ) );
+		$this->assertTrue( is_link( $this->path ) );
+	}
+
+	/**
+	 * If the pending-write note can't be synced to disk (the file or its
+	 * folder), it doesn't count as recorded and .htaccess isn't written.
+	 *
+	 * @return void
+	 */
+	public function test_a_note_that_cannot_be_synced_stops_the_write() {
+		$failures = array(
+			'Could not record the pending write; .htaccess was not changed.' => array( 'fail_sync' => array( '.htaccess.nfd-pending.tmp' ) ),
+			"Could not sync the pending-write note's folder to disk (the filesystem may not support it); .htaccess was not changed." => array( 'fail_folder_sync' => true ),
+		);
+		foreach ( array( self::GOOD, '' ) as $start ) {
+			foreach ( $failures as $reason => $options ) {
+				$this->put( $this->path, $start );
+				$updater = $this->step_recording_updater( false, null, null, $options );
+
+				$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ), $reason );
+				$this->assertSame( $reason, $updater->get_last_error() );
+				$this->assertSame( $start, $this->get( $this->path ), $reason );
+				$this->assertNotContains( 'write .htaccess', $updater->steps, $reason );
+				// No note is left claiming a write that never happened.
+				$this->assertFileDoesNotExist( $this->path . '.nfd-pending', $reason );
+			}
+		}
+
+		// So the next run goes ahead (even from an empty file, which has no backup).
+		$this->assertTrue( $this->step_recording_updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
+	}
+
+	/**
+	 * An earlier unresolved note survives a write whose own note couldn't be
+	 * synced (e.g. a restore through write_locked()).
+	 *
+	 * @return void
+	 */
+	public function test_a_failed_note_sync_keeps_an_earlier_note() {
+		$this->put( $this->path . '.nfd-pending', 'earlier' );
+		$updater = $this->step_recording_updater( false, null, null, array( 'fail_folder_sync' => true ) );
+
+		$this->assertFalse( $updater->write_locked( $this->path, "# BEGIN Other\n# END Other\n" ) );
+		$this->assertSame( 'earlier', $this->get( $this->path . '.nfd-pending' ) );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * The backup alone doesn't need its folder synced (the note's folder sync
+	 * covers it): a folder that can't be synced doesn't stop refreshing it.
+	 *
+	 * @return void
+	 */
+	public function test_a_folder_that_cannot_be_synced_does_not_stop_the_backup() {
+		$updater = $this->step_recording_updater( false, null, null, array( 'fail_folder_sync' => true ) );
+
+		$this->assertTrue( $updater->call( 'refresh_backup_with', $this->path ) );
+		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
 	}
 }
