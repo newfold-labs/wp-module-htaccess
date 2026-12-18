@@ -373,7 +373,7 @@ class Scanner {
 
 		$path = $this->get_htaccess_path();
 		if ( '' === $path ) {
-			$result['full_file_issues'][] = 'Could not resolve .htaccess path.';
+			$this->refuse_restore( $result, 'Could not resolve .htaccess path.' );
 			return $result;
 		}
 
@@ -389,10 +389,13 @@ class Scanner {
 			$result['full_file_valid']  = (bool) $pre['file_valid'];
 			$result['full_file_issues'] = (array) ( $pre['file_issues'] ?? array() );
 			if ( empty( $pre['file_valid'] ) ) {
-				// Make the skipped restore visible (CLI prints these as warnings).
-				$result['full_file_issues'][] = sprintf(
-					'File fails validation but the site returned HTTP %d, not a 5xx; left as is, not restored (use --force to restore anyway).',
-					(int) ( $pre['http_status'] ?? 0 )
+				// Make the skipped restore visible (CLI warnings, writeRefused for the daily scan).
+				$this->refuse_restore(
+					$result,
+					sprintf(
+						'File fails validation but the site returned HTTP %d, not a 5xx; left as is, not restored (use --force to restore anyway).',
+						(int) ( $pre['http_status'] ?? 0 )
+					)
 				);
 			}
 			return $result;
@@ -401,7 +404,7 @@ class Scanner {
 		// 2) Resolve the single rolling backup.
 		$backs = (array) $this->list_backups();
 		if ( empty( $backs ) ) {
-			$result['full_file_issues'][] = 'No backup found.';
+			$this->refuse_restore( $result, 'No backup found.' );
 			return $result;
 		}
 
@@ -409,13 +412,13 @@ class Scanner {
 		$src         = dirname( $path ) . DIRECTORY_SEPARATOR . $backup_name;
 
 		if ( ! is_readable( $src ) ) {
-			$result['full_file_issues'][] = 'Backup is missing or unreadable.';
+			$this->refuse_restore( $result, 'Backup is missing or unreadable.' );
 			return $result;
 		}
 
 		// Respect a read-only .htaccess set by the site owner (same rule as the Updater's writes).
 		if ( ! $this->updater->is_path_writable( $path ) ) {
-			$result['full_file_issues'][] = '.htaccess is read-only; not restoring.';
+			$this->refuse_restore( $result, '.htaccess is read-only; not restoring.' );
 			return $result;
 		}
 
@@ -425,7 +428,7 @@ class Scanner {
 		// short read can end on a valid boundary and still pass validation.
 		$backup_raw = (string) $this->updater->read_complete_file( $src );
 		if ( ! $this->updater->is_restorable_backup( $backup_raw ) ) {
-			$result['full_file_issues'][] = 'Backup is empty or invalid; not restoring.';
+			$this->refuse_restore( $result, 'Backup is empty or invalid; not restoring.' );
 			return $result;
 		}
 
@@ -446,9 +449,12 @@ class Scanner {
 
 		// $create: restoring a deleted .htaccess from the validated backup is allowed.
 		if ( ! $this->updater->write_locked( $path, $backup_raw, $guard, true ) ) {
-			$result['full_file_issues'][] = $changed
-				? 'File changed since it was checked; not restoring.'
-				: trim( 'Backup restore failed. ' . $this->updater->get_last_error() );
+			if ( $changed ) {
+				$this->refuse_restore( $result, 'File changed since it was checked; not restoring.' );
+			} else {
+				// write_locked() has already fired writeRefused with its reason.
+				$result['full_file_issues'][] = trim( 'Backup restore failed. ' . $this->updater->get_last_error() );
+			}
 			return $result;
 		}
 
@@ -476,6 +482,24 @@ class Scanner {
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Record why a restore of an invalid file didn't happen, and fire
+	 * newfold/htaccess/action/writeRefused with the reason (as the Updater does
+	 * for refused writes), so a skipped daily restore is visible to monitoring.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param array  $result Restore result; the reason is added to full_file_issues.
+	 * @param string $reason Why the file was not restored.
+	 * @return void
+	 */
+	protected function refuse_restore( array &$result, $reason ) {
+		$result['full_file_issues'][] = $reason;
+		if ( function_exists( 'do_action' ) ) {
+			do_action( 'newfold/htaccess/action/writeRefused', $reason );
+		}
 	}
 
 	/**

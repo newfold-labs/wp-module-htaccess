@@ -115,6 +115,23 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	}
 
 	/**
+	 * Run $callback and collect every writeRefused reason it fires.
+	 *
+	 * @param callable $callback Code to run.
+	 * @return array { 0: $callback's return value, 1: string[] reasons }
+	 */
+	private function collect_refusals( $callback ) {
+		$reasons  = array();
+		$listener = function ( $reason ) use ( &$reasons ) {
+			$reasons[] = $reason;
+		};
+		add_action( 'newfold/htaccess/action/writeRefused', $listener );
+		$result = call_user_func( $callback );
+		remove_action( 'newfold/htaccess/action/writeRefused', $listener );
+		return array( $result, $reasons );
+	}
+
+	/**
 	 * Updater bound to the test file, with an optional post-write result and read override.
 	 *
 	 * @param bool|callable $post_write_issue What scan_for_issues() reports, or a callable returning it.
@@ -1062,15 +1079,22 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			protected function scan_for_issues() {
 				return true;
 			}
-			public function write_locked( $path, $data, $guard = null, $create = false ) {
+			protected function write_locked_unhooked( $path, $data, $guard = null, $create = false ) {
 				$this->last_error = 'Timed out waiting for the .htaccess lock.';
 				return false;
 			}
 		};
 		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
 
-		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		list( $result, $reasons ) = $this->collect_refusals(
+			function () use ( $updater ) {
+				return $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+			}
+		);
+		$this->assertFalse( $result );
 		$this->assertStringStartsWith( 'The post-write health check failed and the rollback did not complete', $updater->get_last_error() );
+		// One refusal per apply: the rollback inside it doesn't fire its own.
+		$this->assertSame( array( $updater->get_last_error() ), $reasons );
 		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
 	}
 
@@ -1734,4 +1758,44 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertSame( $broken, $this->get( $this->path ) );
 	}
 
+	/**
+	 * Restore refusals fire writeRefused once each, like apply's; a guard that
+	 * declines a write fires nothing.
+	 *
+	 * @return void
+	 */
+	public function test_restore_refusals_fire_the_write_refused_action() {
+		$flagged = self::GOOD . "# BEGIN custom redirects\nRedirect 301 /a /b\n";
+		$this->put( $this->path, $flagged );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		// A restore the daily scan skips (invalid file, working site).
+		list( , $reasons ) = $this->collect_refusals(
+			function () {
+				return $this->scanner( null, 200 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+			}
+		);
+		$this->assertSame( array( 'File fails validation but the site returned HTTP 200, not a 5xx; left as is, not restored (use --force to restore anyway).' ), $reasons );
+
+		// A refused write_locked() (here: a read-only file).
+		$updater = $this->updater();
+		chmod( $this->path, 0444 );
+		list( $written, $reasons ) = $this->collect_refusals(
+			function () use ( $updater ) {
+				return $updater->write_locked( $this->path, self::GOOD );
+			}
+		);
+		chmod( $this->path, 0644 );
+		$this->assertFalse( $written );
+		$this->assertSame( array( '.htaccess is not writable (read-only?); left as it is.' ), $reasons );
+
+		// A guard that declines is a decision, not a refusal.
+		list( $written, $reasons ) = $this->collect_refusals(
+			function () use ( $updater ) {
+				return $updater->write_locked( $this->path, self::GOOD, '__return_false' );
+			}
+		);
+		$this->assertFalse( $written );
+		$this->assertSame( array(), $reasons );
+	}
 }

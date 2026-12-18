@@ -89,13 +89,9 @@ class Updater {
 	 */
 	public function apply_managed_block( $body, $host, $version, $legacy_labels = array() ) {
 		$written = $this->apply_managed_block_unhooked( $body, $host, $version, $legacy_labels );
-
-		// Make refusals visible (logging, monitoring). Fired here, after every
-		// lock has been released, so listeners can't deadlock on .htaccess.
-		if ( ! $written && '' !== $this->last_error && function_exists( 'do_action' ) ) {
-			do_action( 'newfold/htaccess/action/writeRefused', $this->last_error );
+		if ( ! $written ) {
+			$this->report_refusal();
 		}
-
 		return $written;
 	}
 
@@ -237,7 +233,7 @@ class Updater {
 		// still holds what we wrote, so another writer's later change is kept.
 		if ( $this->scan_for_issues() ) {
 			$changed_since = false;
-			$rolled_back   = $this->write_locked(
+			$rolled_back   = $this->write_locked_unhooked(
 				$path,
 				$current_raw,
 				static function ( $current ) use ( $final, &$changed_since ) {
@@ -1180,6 +1176,26 @@ class Updater {
 	 * @return bool True when written.
 	 */
 	public function write_locked( $path, $data, $guard = null, $create = false ) {
+		$written = $this->write_locked_unhooked( $path, $data, $guard, $create );
+		if ( ! $written ) {
+			$this->report_refusal();
+		}
+		return $written;
+	}
+
+	/**
+	 * The body of write_locked(), without the refusal action (for use inside
+	 * apply_managed_block(), which reports its own refusal).
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string        $path   File path.
+	 * @param string        $data   New contents.
+	 * @param callable|null $guard  Optional fn( string $current ): bool. Return false to skip the write.
+	 * @param bool          $create Create the file if it is missing.
+	 * @return bool True when written.
+	 */
+	protected function write_locked_unhooked( $path, $data, $guard = null, $create = false ) {
 		$this->last_error = '';
 
 		// Don't create a missing file unless the guard would accept a missing
@@ -1285,6 +1301,23 @@ class Updater {
 	 */
 	public function get_last_error() {
 		return (string) $this->last_error;
+	}
+
+	/**
+	 * Fire newfold/htaccess/action/writeRefused with the last error, if there is one.
+	 *
+	 * Called by the public write methods after every lock has been released, so
+	 * listeners (logging, monitoring) can't deadlock on .htaccess. A guard that
+	 * declined a write leaves no error and fires nothing.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return void
+	 */
+	protected function report_refusal() {
+		if ( '' !== $this->last_error && function_exists( 'do_action' ) ) {
+			do_action( 'newfold/htaccess/action/writeRefused', $this->last_error );
+		}
 	}
 
 	/**
