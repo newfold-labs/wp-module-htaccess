@@ -40,7 +40,7 @@ final class Config {
 	 * newfold/htaccess/filter/managerEnabled filter returns false (plugin or
 	 * mu-plugin; themes load too late).
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @return bool
 	 */

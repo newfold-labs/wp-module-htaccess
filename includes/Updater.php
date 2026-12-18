@@ -27,7 +27,7 @@ class Updater {
 	/**
 	 * Seconds to keep retrying a file lock before giving up.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @var float
 	 */
@@ -102,7 +102,7 @@ class Updater {
 	/**
 	 * The body of apply_managed_block(), without the refusal action.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string $body          Concatenated NFD fragments.
 	 * @param string $host          Host label for header.
@@ -264,7 +264,7 @@ class Updater {
 	 *
 	 * Pure: reads nothing from disk and writes nothing.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string  $current_raw   Current file contents.
 	 * @param string  $body          Block body.
@@ -389,7 +389,7 @@ class Updater {
 	 *
 	 * Runs fragment code, so call it before taking a lock on .htaccess.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param Fragment[] $fragments Enabled fragments.
 	 * @param mixed      $context   Optional context.
@@ -416,7 +416,7 @@ class Updater {
 	 * Pure text work: the patches are collected beforehand by collect_fragment_patches().
 	 *
 	 * @since 1.0.0
-	 * @since 1.1.1 Takes collected patches instead of fragments and a context.
+	 * @since 1.2.0 Takes collected patches instead of fragments and a context.
 	 *
 	 * @param string  $full_text Complete .htaccess text (LF normalized preferred).
 	 * @param array[] $patches   Patches from collect_fragment_patches().
@@ -672,7 +672,7 @@ class Updater {
 	 * Restore the backup over the current .htaccess.
 	 *
 	 * @since 1.0.0
-	 * @since 1.1.1 Validates the backup; with $expected, restores only if the file still holds it.
+	 * @since 1.2.0 Validates the backup; with $expected, restores only if the file still holds it.
 	 *              No longer used by apply_managed_block(), which rolls back to its in-memory
 	 *              pre-write snapshot; kept for subclasses and callers.
 	 *
@@ -705,7 +705,7 @@ class Updater {
 	/**
 	 * Whether backup contents are fit to restore: not empty and valid.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string $text Backup contents.
 	 * @return bool
@@ -762,7 +762,7 @@ class Updater {
 	 * rather than replaced, so other writers that lock the same file stay
 	 * serialized with us and the owner's permissions are kept.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string     $path     File path.
 	 * @param float|null $deadline Optional microtime() by which the lock must be taken.
@@ -815,7 +815,7 @@ class Updater {
 	/**
 	 * Take the module lock (.htaccess.nfd-lock next to .htaccess).
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string     $path     .htaccess path.
 	 * @param float|null $deadline Optional microtime() by which the lock must be taken.
@@ -848,7 +848,7 @@ class Updater {
 	/**
 	 * Release the module lock, if held.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @return void
 	 */
@@ -869,7 +869,7 @@ class Updater {
 	 * stuck lock holder (or a callback that touches .htaccess while we hold the
 	 * lock) costs a bounded wait instead of hanging the request.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param resource   $fp        Open handle.
 	 * @param int        $operation LOCK_SH or LOCK_EX.
@@ -897,7 +897,7 @@ class Updater {
 	/**
 	 * Release a handle from open_locked().
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param resource $fp Locked handle.
 	 * @return void
@@ -913,7 +913,7 @@ class Updater {
 	/**
 	 * Read the whole file through a locked handle.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param resource $fp Locked handle.
 	 * @return string|false Contents, or false on failure.
@@ -929,7 +929,7 @@ class Updater {
 	/**
 	 * Whether an open handle still refers to the file at $path (same device and inode).
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param resource $fp   Open handle.
 	 * @param string   $path File path.
@@ -951,7 +951,7 @@ class Updater {
 	 * A short read can stop on a valid boundary and pass validation, so the
 	 * length is compared with the size of the open handle.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param resource     $fp  Handle the text was read from.
 	 * @param string|false $buf Contents read.
@@ -974,7 +974,7 @@ class Updater {
 	 * If the process dies mid-write, the note stays, and last_write_finished()
 	 * keeps the backup from being refreshed from a possibly partial file.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param resource $fp       Locked handle.
 	 * @param string   $path     File path.
@@ -1043,7 +1043,7 @@ class Updater {
 	 * been interrupted: the module then neither builds on the file nor backs it
 	 * up, and the note stays until the file is resolved.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string $path    File path.
 	 * @param string $current Contents read under the lock.
@@ -1080,7 +1080,7 @@ class Updater {
 	 *
 	 * Like the backup, it starts with ".ht", which Apache refuses to serve by default.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string $path File path.
 	 * @return string
@@ -1092,7 +1092,7 @@ class Updater {
 	/**
 	 * Delete a file without running WordPress filters (safe while a lock is held).
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string $file File path.
 	 * @return void
@@ -1109,7 +1109,7 @@ class Updater {
 	 *
 	 * If the write fails part-way, the previous contents are written back.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param resource    $fp       Locked handle.
 	 * @param string      $data     New contents.
@@ -1132,7 +1132,7 @@ class Updater {
 	/**
 	 * Replace the contents of a locked handle with data.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param resource $fp   Locked handle.
 	 * @param string   $data Contents.
@@ -1159,7 +1159,7 @@ class Updater {
 	 * The optional guard sees the contents read under the lock and decides whether
 	 * to go ahead, so a decision made from an earlier (unlocked) read is re-checked.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string        $path   File path.
 	 * @param string        $data   New contents.
@@ -1208,7 +1208,7 @@ class Updater {
 	 * must itself be writable, so a read-only (e.g. 0444) .htaccess is left alone
 	 * instead of being replaced via rename().
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string $path File path.
 	 * @return bool
@@ -1227,7 +1227,7 @@ class Updater {
 	/**
 	 * Run the whole-file validator on a text.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string $text File contents.
 	 * @return bool
@@ -1239,7 +1239,7 @@ class Updater {
 	/**
 	 * The Validator this updater reuses for whole-file checks.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @return Validator
 	 */
@@ -1253,7 +1253,7 @@ class Updater {
 	/**
 	 * Why the last write attempt (apply_managed_block() or write_locked()) didn't write, for the CLI and logs.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @return string Empty when the last call wrote or had nothing to change.
 	 */
@@ -1267,7 +1267,7 @@ class Updater {
 	 * For callers outside the Updater (e.g. the Scanner reading the backup before
 	 * a restore): a short read can end on a valid boundary and still validate.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string $path File path.
 	 * @return string
@@ -1283,7 +1283,7 @@ class Updater {
 	 * and contents that fail whole-file validation (e.g. a file cut mid-block).
 	 * A file holding only whitespace is not an empty read and is accepted.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string $path Path the text was read from.
 	 * @param string $text Contents read.
@@ -1370,7 +1370,7 @@ class Updater {
 	/**
 	 * Whether a freshly written tmp file holds exactly $data's length.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @param string $tmp  Tmp file path.
 	 * @param string $data Data written.

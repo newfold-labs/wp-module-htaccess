@@ -311,7 +311,7 @@ class Scanner {
 	/**
 	 * Why the last write through the Updater was refused ('' if it wasn't).
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @return string
 	 */

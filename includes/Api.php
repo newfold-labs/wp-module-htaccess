@@ -261,7 +261,7 @@ class Api {
 	 * skips identical values).
 	 *
 	 * @since 1.0.0
-	 * @since 1.1.1 One entry per fragment ID.
+	 * @since 1.2.0 One entry per fragment ID.
 	 *
 	 * @param Fragment $fragment Fragment to stash.
 	 * @return void

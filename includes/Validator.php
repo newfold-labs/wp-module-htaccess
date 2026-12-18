@@ -105,7 +105,7 @@ class Validator {
 	 * Later validations on this instance reuse the results, so a caller that
 	 * validates while holding a file lock doesn't run plugin filter code then.
 	 *
-	 * @since 1.1.1
+	 * @since 1.2.0
 	 *
 	 * @return void
 	 */
