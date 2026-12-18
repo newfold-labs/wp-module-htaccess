@@ -753,6 +753,9 @@ class Updater {
 	/**
 	 * Read a file's contents safely. Returns empty string on failure.
 	 *
+	 * apply_managed_block() and read_complete_file() read with read_file_locked(),
+	 * so overriding this no longer changes what they read.
+	 *
 	 * @since 1.0.0
 	 * @since 1.2.0 Reads under a shared lock (see read_file_locked()).
 	 *

@@ -611,14 +611,15 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	 * (optionally) the unlocked read are stubbed; diagnose(), read_file() and
 	 * list_backups() otherwise run as in production.
 	 *
-	 * @param string|null  $htaccess_read What an unlocked read returns, or null to read the file.
-	 * @param int          $http_status   Loopback status to report (0 = unreachable).
-	 * @param Updater|null $updater       Updater to use (default: the test updater).
+	 * @param string|null    $htaccess_read What an unlocked read returns, or null to read the file.
+	 * @param int            $http_status   Loopback status to report (0 = unreachable).
+	 * @param Updater|null   $updater       Updater to use (default: the test updater).
+	 * @param Validator|null $validator     Validator to use (default: a plain Validator).
 	 * @return Scanner
 	 */
-	private function scanner( $htaccess_read = null, $http_status = 0, $updater = null ) {
+	private function scanner( $htaccess_read = null, $http_status = 0, $updater = null, $validator = null ) {
 		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
-		return new class( $updater ? $updater : $this->updater(), new Validator(), $this->path, $htaccess_read, $http_status ) extends Scanner {
+		return new class( $updater ? $updater : $this->updater(), $validator ? $validator : new Validator(), $this->path, $htaccess_read, $http_status ) extends Scanner {
 			/**
 			 * Test file.
 			 *
@@ -2071,5 +2072,30 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
 
 		$this->assertSame( self::GOOD, $updater->read_complete_file( $this->path ) );
+	}
+
+	/**
+	 * The restore checks the backup with the Scanner's own validator too, so a
+	 * stricter one given to the Scanner can refuse a backup.
+	 *
+	 * @return void
+	 */
+	public function test_restore_checks_the_backup_with_the_scanners_validator() {
+		$broken = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\n";
+		$this->put( $this->path, $broken );
+		$this->put( $this->backup_path(), self::GOOD . "# rejected by the strict validator\n" );
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$strict = new class() extends Validator {
+			public function is_valid( $text, $exclusive_block_ids = array() ) {
+				return parent::is_valid( $text, $exclusive_block_ids ) && false === strpos( (string) $text, 'rejected by the strict validator' );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$result = $this->scanner( null, 500, null, $strict )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+
+		$this->assertFalse( $result['restored'] );
+		$this->assertContains( 'Backup is empty or invalid; not restoring.', $result['full_file_issues'] );
+		$this->assertSame( $broken, $this->get( $this->path ) );
 	}
 }

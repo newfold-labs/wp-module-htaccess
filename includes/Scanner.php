@@ -467,7 +467,7 @@ class Scanner {
 		// The backup is read under a shared lock and must be read in full: a
 		// short read can end on a valid boundary and still pass validation.
 		$backup_raw = (string) $this->updater->read_complete_file( $src );
-		if ( ! $this->updater->is_restorable_backup( $backup_raw ) ) {
+		if ( ! $this->is_restorable_backup( $backup_raw ) ) {
 			$this->refuse_restore( $result, 'Backup is empty or invalid; not restoring.' );
 			return $result;
 		}
@@ -522,6 +522,20 @@ class Scanner {
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Whether backup contents are fit to restore: the Updater's rule (not empty,
+	 * valid) and this Scanner's own validator, which may be stricter.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $text Backup contents.
+	 * @return bool
+	 */
+	protected function is_restorable_backup( $text ) {
+		return $this->updater->is_restorable_backup( $text )
+			&& $this->validator->is_valid( Text::normalize_lf( (string) $text, true ), array() );
 	}
 
 	/**
