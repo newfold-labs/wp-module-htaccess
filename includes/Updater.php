@@ -198,7 +198,7 @@ class Updater {
 
 		// After an interrupted write the file could be a valid-looking partial
 		// one: don't build on it or back it up until that's resolved.
-		if ( ! $this->last_write_finished( $path, $current_raw ) ) {
+		if ( ! $this->last_write_finished( $path, $current_raw, $deadline ) ) {
 			$this->release_lock( $fp );
 			$this->last_error = 'An earlier write to .htaccess may not have finished (.htaccess.nfd-pending is present and does not match the file); not writing until the file is checked. If .htaccess is correct, delete .htaccess.nfd-pending; otherwise restore it from .htaccess.nfd-backup.';
 			return false;
@@ -1045,11 +1045,12 @@ class Updater {
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param string $path    File path.
-	 * @param string $current Contents read under the lock.
+	 * @param string     $path     File path.
+	 * @param string     $current  Contents read under the lock.
+	 * @param float|null $deadline Optional microtime() by which the backup's lock must be taken (the caller's lock budget).
 	 * @return bool
 	 */
-	protected function last_write_finished( $path, $current ) {
+	protected function last_write_finished( $path, $current, $deadline = null ) {
 		$note = $this->get_pending_note_path( $path );
 		clearstatcache( true, $note );
 		if ( ! file_exists( $note ) ) {
@@ -1066,7 +1067,9 @@ class Updater {
 		if ( ! $finished ) {
 			// Put back to the pre-write contents (e.g. a manual restore). The
 			// backup is never empty, so an empty read means it couldn't be read.
-			$backup   = $this->read_file( $this->get_backup_path( $path ) );
+			// The backup is read within the caller's lock budget, since .htaccess
+			// is locked while this runs.
+			$backup   = $this->read_file( $this->get_backup_path( $path ), $deadline );
 			$finished = '' !== $backup && $backup === (string) $current;
 		}
 		if ( $finished ) {

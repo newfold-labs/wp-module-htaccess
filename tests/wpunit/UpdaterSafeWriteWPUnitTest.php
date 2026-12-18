@@ -1491,4 +1491,59 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 		$this->assertSame( array(), glob( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-backup.tmp-*' ) );
 	}
+
+	/**
+	 * Every lock one apply takes, including the backup read that resolves a
+	 * pending-write note, shares one deadline: a contended backup can't add a
+	 * second wait while .htaccess is locked.
+	 *
+	 * @return void
+	 */
+	public function test_resolving_a_pending_note_stays_within_the_lock_budget() {
+		// A manual restore: the file was put back from the backup, so the note
+		// doesn't match the file and the backup has to be read to resolve it.
+		$note = $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending';
+		$this->put( $note, hash( 'sha256', 'an interrupted write' ) );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+
+			/**
+			 * Deadline passed to each acquire_lock() call.
+			 *
+			 * @var array
+			 */
+			public $deadlines = array();
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function scan_for_issues() {
+				return false;
+			}
+			protected function acquire_lock( $fp, $operation, $deadline = null ) {
+				$this->deadlines[] = $deadline;
+				return parent::acquire_lock( $fp, $operation, $deadline );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertFileDoesNotExist( $note );
+
+		// Module lock, .htaccess lock, backup read: one shared, non-null deadline.
+		$this->assertCount( 3, $updater->deadlines );
+		$this->assertNotNull( $updater->deadlines[0] );
+		$this->assertSame( array( $updater->deadlines[0] ), array_values( array_unique( $updater->deadlines, SORT_REGULAR ) ) );
+	}
 }
