@@ -2553,6 +2553,9 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			protected function owns_folder_of( $fp, $file ) {
 				return empty( $this->options['foreign_folder'] ) && parent::owns_folder_of( $fp, $file );
 			}
+			protected function has_process_to_itself() {
+				return empty( $this->options['threaded'] ) && parent::has_process_to_itself();
+			}
 			protected function owner_of( $path ) {
 				return in_array( basename( $path ), $this->option_list( 'root_owned' ), true ) ? 0 : parent::owner_of( $path );
 			}
@@ -3350,5 +3353,70 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->step_recording_updater( true, null, null, array( 'root_owned' => array( '.htaccess.nfd-backup' ) ) )->call( 'refresh_backup_with', $this->path );
 		clearstatcache();
 		$this->assertSame( 0600, fileperms( $this->backup_path() ) & 0777 );
+	}
+
+	/**
+	 * In a folder another user owns (no chmod() there), the backup is still
+	 * created within .htaccess's permissions. Where the umask can't be used
+	 * either (threaded PHP), a backup that would be more readable is refused,
+	 * and .htaccess isn't changed.
+	 *
+	 * @return void
+	 */
+	public function test_in_a_folder_another_user_owns_the_backup_keeps_the_cap() {
+		$umask = umask( 022 );
+		try {
+			foreach ( array( 0600, 0640, 0644 ) as $source ) {
+				chmod( $this->path, 0644 );
+				$this->put( $this->path, self::GOOD );
+				chmod( $this->path, $source );
+				wp_delete_file( $this->backup_path() );
+				$updater = $this->step_recording_updater( false, null, null, array( 'foreign_folder' => true ) );
+				$this->assertTrue( $updater->call( 'refresh_backup_with', $this->path ), "source $source" );
+				clearstatcache();
+				$this->assertSame( $source, fileperms( $this->backup_path() ) & 0777, "source $source" );
+				$this->assertSame( 022, umask(), 'the umask is put back' );
+			}
+
+			// No umask either (threaded PHP): a 0644 backup of a 0600 file is refused.
+			$options = array(
+				'foreign_folder' => true,
+				'threaded'       => true,
+			);
+			chmod( $this->path, 0644 );
+			$this->put( $this->path, self::GOOD );
+			chmod( $this->path, 0600 );
+			$this->put( $this->backup_path(), self::GOOD );
+			chmod( $this->backup_path(), 0600 );
+			$updater = $this->step_recording_updater( false, null, null, $options );
+			$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+			$this->assertStringContainsString( 'readable by more users than .htaccess', $updater->get_last_error() );
+			$this->assertSame( self::GOOD, $this->get( $this->path ) );
+			$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
+			clearstatcache();
+			$this->assertSame( 0600, fileperms( $this->backup_path() ) & 0777 );
+			$this->assertSame( array(), glob( $this->backup_path() . '.tmp-*' ) );
+
+			// The same as root (no umask there either when threaded).
+			$root = $this->step_recording_updater( true, null, null, array( 'threaded' => true ) );
+			$this->assertFalse( $root->call( 'refresh_backup_with', $this->path ) );
+			$this->assertStringContainsString( 'readable by more users than .htaccess', $root->get_last_error() );
+			$this->assertSame( array(), glob( $this->backup_path() . '.tmp-*' ) );
+
+			// Group write access alone (e.g. from a default ACL) isn't refused:
+			// it doesn't make the contents readable by more users.
+			chmod( $this->path, 0640 );
+			umask( 007 );
+			$this->assertTrue( $this->step_recording_updater( false, null, null, $options )->call( 'refresh_backup_with', $this->path ) );
+			clearstatcache();
+			$this->assertSame( 0660, fileperms( $this->backup_path() ) & 0777 );
+			umask( 022 );
+
+			// ...and one that the default permissions already satisfy is written.
+			chmod( $this->path, 0644 );
+			$this->assertTrue( $this->step_recording_updater( false, null, null, $options )->call( 'refresh_backup_with', $this->path ) );
+		} finally {
+			umask( $umask );
+		}
 	}
 }

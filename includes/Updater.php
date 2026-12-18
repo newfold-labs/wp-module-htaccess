@@ -53,6 +53,13 @@ class Updater {
 	private const UNSAFE_BACKUP_ERROR = 'The backup (.htaccess.nfd-backup) is a link, or the site\'s user couldn\'t read it; not using it as root.';
 
 	/**
+	 * Reason given when the backup can't be kept from being more readable than .htaccess.
+	 *
+	 * @var string
+	 */
+	private const BACKUP_MODE_ERROR = 'Could not create the backup (.htaccess.nfd-backup) without it being readable by more users than .htaccess (for example, a default ACL or threaded PHP, in a folder another user owns); not writing. Run this as the folder\'s owner.';
+
+	/**
 	 * Reason given when, running as root, .htaccess is a symlink or a hard link.
 	 *
 	 * @var string
@@ -1597,7 +1604,9 @@ class Updater {
 	 * @return resource|false
 	 */
 	protected function open_new_file( $file, $open ) {
-		$owner = $this->running_as_root() ? $this->folder_owner( $file ) : null;
+		// Switching user is process-wide: not done while other requests share
+		// the process (threaded PHP); the file is then created as root.
+		$owner = $this->running_as_root() && $this->has_process_to_itself() ? $this->folder_owner( $file ) : null;
 		if ( null !== $owner ) {
 			$egid = $this->switch_effective_user( $owner[0], $owner[1] );
 			if ( false !== $egid ) {
@@ -2117,6 +2126,16 @@ class Updater {
 			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
 			chmod( $tmp, $mode & 0777 );
 		}
+		// Fail closed if the file is readable beyond the cap anyway (a default
+		// ACL, which overrides the umask; or threaded PHP, where the umask isn't
+		// changed), in a folder another user owns, where chmod() isn't safe.
+		if ( null !== $max_mode && ! $this->is_readable_within( $fp, $max_mode ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			fclose( $fp );
+			$this->delete_quietly( $tmp );
+			$this->last_error = self::BACKUP_MODE_ERROR;
+			return false;
+		}
 		$bytes = fwrite( $fp, (string) $data );
 		// A short write (e.g. a full disk) would leave a truncated backup.
 		if ( strlen( (string) $data ) !== $bytes ) {
@@ -2151,14 +2170,15 @@ class Updater {
 	/**
 	 * Create write_file_atomic()'s tmp file, failing if anything is already there.
 	 *
-	 * As root the tmp file is created with its final permissions already set
-	 * (the given mode, or 0644 for a new file; through the umask) rather than
-	 * chmod()-ed afterwards: chmod() goes
-	 * by path and follows symlinks, and the site's user owns the folder, so
-	 * they could swap the tmp file for a symlink and have root change the
-	 * permissions of any file. Other users keep the chmod() (it can only
-	 * touch their own files), so the process-wide umask is changed only for
-	 * root (WP-CLI), never in a web request.
+	 * The tmp file is created with its final permissions already set (the
+	 * given mode; as root, 0644 for a new file) through the umask, so its
+	 * contents are never more readable than intended, even for a moment.
+	 * chmod() afterwards isn't enough: it goes by path and follows symlinks,
+	 * so in a folder another user owns they could swap the tmp file for a
+	 * symlink and have this process change the permissions of its own files
+	 * (any file, as root). The umask is process-wide, so it is changed only
+	 * where no other request shares the process (see has_process_to_itself()),
+	 * and put back straight after.
 	 *
 	 * @since 1.2.0
 	 *
@@ -2171,15 +2191,15 @@ class Updater {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 			return fopen( $tmp, 'xb' );
 		};
-		if ( ! $this->running_as_root() ) {
-			return $this->open_new_file( $tmp, $open );
-		}
 		// As root, a new file with no mode given (the pending note; a backup
 		// always gets one, capped by .htaccess) is 0644 whatever root's umask
 		// is: if it ends up root-owned (no posix extension), the site's user
 		// must still be able to read it (see is_safe_to_read_as_root()).
-		if ( null === $mode ) {
+		if ( null === $mode && $this->running_as_root() ) {
 			$mode = 0644;
+		}
+		if ( null === $mode || ! $this->has_process_to_itself() ) {
+			return $this->open_new_file( $tmp, $open );
 		}
 		// Read and write bits only: neither file is ever executed.
 		$previous = umask( 0777 & ~( $mode & 0666 ) );
@@ -2188,6 +2208,42 @@ class Updater {
 		} finally {
 			umask( $previous );
 		}
+	}
+
+	/**
+	 * Whether this request has the PHP process to itself, so it may briefly
+	 * change process-wide state (the umask; as root, the effective user).
+	 *
+	 * True in WP-CLI and in PHP builds that serve one request per process
+	 * (PHP-FPM, CGI, prefork mod_php). False in a threaded (ZTS) web server,
+	 * where the change would also apply to other requests' threads.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return bool
+	 */
+	protected function has_process_to_itself() {
+		return 'cli' === PHP_SAPI || ! ( defined( 'PHP_ZTS' ) && PHP_ZTS );
+	}
+
+	/**
+	 * Whether an open file is readable by no more users than $max_mode allows
+	 * (its group and others' read bits).
+	 *
+	 * Always true on Windows, where file modes only reflect the read-only flag.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param resource $fp       Open handle.
+	 * @param int      $max_mode Mode whose group and others' read bits the file may not exceed.
+	 * @return bool
+	 */
+	protected function is_readable_within( $fp, $max_mode ) {
+		if ( '\\' === DIRECTORY_SEPARATOR ) {
+			return true;
+		}
+		$stat = fstat( $fp );
+		return is_array( $stat ) && 0 === ( $stat['mode'] & 0044 & ~( (int) $max_mode & 0044 ) );
 	}
 
 	/**
