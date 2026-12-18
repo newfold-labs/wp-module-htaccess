@@ -1892,4 +1892,35 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
 		$this->assertStringContainsString( 'Header set X "1"', $this->get( $this->path ) );
 	}
+
+	/**
+	 * An emptied or deleted .htaccess on a failing site is restored: on cPanel
+	 * hosts the file can hold the PHP handler, so losing it can be what causes
+	 * the 5xx. The block update after the restore sees the same 5xx and is
+	 * rolled back, so the backup is what stays.
+	 *
+	 * @return void
+	 */
+	public function test_an_emptied_or_deleted_file_on_a_failing_site_is_restored() {
+		$key = Options::get_option_name( 'saved_state' );
+		$set = is_multisite() ? 'update_site_option' : 'update_option';
+		$set( $key, array( 'body' => self::BODY ) );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		foreach ( array( 'emptied', 'deleted' ) as $case ) {
+			if ( 'emptied' === $case ) {
+				$this->put( $this->path, '' );
+			} else {
+				wp_delete_file( $this->path );
+			}
+
+			$scanner = $this->scanner( null, 500, $this->updater( true ) );
+			$result  = $scanner->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+
+			$this->assertTrue( $result['restored'], $case );
+			$this->assertFalse( $result['nfd_remediated'], $case );
+			$this->assertSame( 'The post-write health check failed; rolled back to the previous contents.', $scanner->get_last_write_error(), $case );
+			$this->assertSame( self::GOOD, $this->get( $this->path ), $case );
+		}
+	}
 }
