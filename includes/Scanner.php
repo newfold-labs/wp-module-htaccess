@@ -85,12 +85,17 @@ class Scanner {
 			'file_sha256' => '',
 		);
 
+		// The only early return: no path to check at all (the restore stops on
+		// this too, before its unchanged-file check).
 		$path = $this->get_htaccess_path();
 		if ( '' === $path ) {
 			$result['file_issues'][] = 'Could not resolve .htaccess path.';
 			return $result;
 		}
 
+		// A missing or unreadable file reads as '' and is hashed like any other
+		// contents, so a restore can still confirm it is unchanged under the lock.
+		// The loopback probe below runs for it too.
 		$raw                   = (string) $this->read_file( $path );
 		$result['file_sha256'] = hash( 'sha256', $raw );
 		$text                  = Text::normalize_lf( $raw, true );
