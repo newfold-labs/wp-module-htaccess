@@ -1604,4 +1604,90 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $live );
 	}
 
+	/**
+	 * A put-back after a failed write counts only if it reads back.
+	 *
+	 * @return void
+	 */
+	public function test_a_put_back_that_does_not_read_back_is_reported() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function put_handle( $fp, $data ) {
+				// The write fails part-way; the put-back reports success but
+				// leaves the file cut short (e.g. a buffered write lost on flush).
+				rewind( $fp );
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
+				fwrite( $fp, substr( $data, 0, 10 ) );
+				ftruncate( $fp, 10 );
+				return UpdaterSafeWriteWPUnitTest::GOOD === $data;
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( 'could not be put back', $updater->get_last_error() );
+		$this->assertStringNotContainsString( 'were put back', $updater->get_last_error() );
+		$this->assertFileExists( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
+	}
+
+	/**
+	 * A write that reports an error but reads back in full counts as written.
+	 *
+	 * @return void
+	 */
+	public function test_a_write_that_reads_back_in_full_counts_as_written() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+
+			/**
+			 * Calls to put_handle() so far.
+			 *
+			 * @var int
+			 */
+			private $puts = 0;
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function scan_for_issues() {
+				return false;
+			}
+			protected function put_handle( $fp, $data ) {
+				// The write lands in full but its last flush reports an error;
+				// the put-back then fails before writing anything.
+				if ( 1 === ++$this->puts ) {
+					parent::put_handle( $fp, $data );
+				}
+				return false;
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( '', $updater->get_last_error() );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
+		$this->assertFileDoesNotExist( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
+	}
 }

@@ -1004,15 +1004,23 @@ class Updater {
 
 		$ok = $this->write_handle( $fp, $data, $previous );
 
-		// Trust only what reads back: success means the file now holds exactly $data.
+		// Trust only what reads back: success means the file now holds exactly
+		// $data, and a put-back counts only if the previous contents read back.
 		$now = $this->read_handle( $fp );
-		if ( $ok && (string) $data !== $now ) {
+		if ( ! $ok && (string) $data === $now ) {
+			// A flush reported an error, but the new contents read back in full.
+			$ok = true;
+		} elseif ( ! $ok ) {
+			$this->last_error = ( (string) $previous === $now )
+				? 'Writing .htaccess failed; the previous contents were put back.'
+				: 'Writing .htaccess failed and the previous contents could not be put back; .htaccess may be incomplete. Left the pending-write note in place. Restore .htaccess from .htaccess.nfd-backup.';
+		} elseif ( (string) $data !== $now ) {
 			$ok = false;
 			if ( $this->put_handle( $fp, (string) $previous ) && (string) $previous === $this->read_handle( $fp ) ) {
 				$now              = (string) $previous;
 				$this->last_error = 'Writing .htaccess reported success but the file did not read back as written; the previous contents were put back.';
 			} else {
-				$this->last_error = 'Writing .htaccess reported success but the file did not read back as written, and the previous contents could not be confirmed; left the pending-write note in place. Restore it from .htaccess.nfd-backup.';
+				$this->last_error = 'Writing .htaccess reported success but the file did not read back as written, and the previous contents could not be confirmed; left the pending-write note in place. Restore .htaccess from .htaccess.nfd-backup.';
 			}
 		}
 		if ( is_string( $now ) && (string) $data === $now ) {
@@ -1112,7 +1120,8 @@ class Updater {
 	/**
 	 * Replace the contents of a locked file in place.
 	 *
-	 * If the write fails part-way, the previous contents are written back.
+	 * If the write fails part-way, the previous contents are written back. Whether
+	 * that worked is for the caller to confirm by reading the file back.
 	 *
 	 * @since 1.2.0
 	 *
@@ -1126,10 +1135,8 @@ class Updater {
 		if ( $this->put_handle( $fp, $data ) ) {
 			return true;
 		}
-		if ( null !== $previous && $this->put_handle( $fp, (string) $previous ) ) {
-			$this->last_error = 'Writing .htaccess failed; the previous contents were put back.';
-		} else {
-			$this->last_error = 'Writing .htaccess failed and the previous contents could not be put back; .htaccess may be incomplete. Restore it from .htaccess.nfd-backup.';
+		if ( null !== $previous ) {
+			$this->put_handle( $fp, (string) $previous );
 		}
 		return false;
 	}
