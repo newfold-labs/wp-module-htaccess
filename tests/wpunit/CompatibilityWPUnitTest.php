@@ -15,8 +15,8 @@ class CompatibilityWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase {
 	/**
 	 * Subclasses of Updater and Scanner written against 1.1.0 still load.
 	 *
-	 * PHP 8 stops with a fatal error on an incompatible override, so the
-	 * subclasses are declared in a child process.
+	 * PHP 8 stops with a fatal error on an incompatible override (PHP 7 only
+	 * warns), so the subclasses are declared in a child process.
 	 *
 	 * @return void
 	 */
@@ -24,6 +24,7 @@ class CompatibilityWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase {
 		$run = $this->run_php_script( 'subclasses-of-1.1.0.php' );
 
 		$this->assertSame( 0, $run['exit'], $run['stderr'] );
+		$this->assertStringNotContainsString( 'Declaration of', $run['stderr'] );
 		$this->assertSame( 'ok', $run['stdout'], $run['stderr'] );
 	}
 }

@@ -4,8 +4,9 @@
  * method they could override, with its 1.1.0 signature.
  *
  * PHP 8 stops with a fatal error when it declares a class whose override isn't
- * compatible with the parent method, so CompatibilityWPUnitTest runs this in a
- * child process and expects it to print "ok".
+ * compatible with the parent method (PHP 7 warns), so CompatibilityWPUnitTest
+ * runs this in a child process and expects it to print "ok". It also checks
+ * that each of these methods still exists on the parent and isn't private.
  *
  * Usage: php subclasses-of-1.1.0.php <path to vendor/autoload.php>
  *
@@ -162,7 +163,7 @@ class Scanner_From_1_1_0 extends Scanner {
 	}
 
 	protected function copy_overwrite( $src, $dst ) {
-		return false; // Removed from Scanner in 1.2.0; a subclass may still declare it.
+		return parent::copy_overwrite( $src, $dst );
 	}
 
 	protected function scan_dir( $dir ) {
@@ -182,4 +183,19 @@ class Scanner_From_1_1_0 extends Scanner {
 	}
 }
 
-echo 'ok';
+// Each method above must still exist on the parent, and not be private
+// (a subclass calling parent::method() would fail at run time).
+$missing = array();
+foreach ( array( Updater_From_1_1_0::class, Scanner_From_1_1_0::class ) as $class ) {
+	$parent = get_parent_class( $class );
+	foreach ( ( new \ReflectionClass( $class ) )->getMethods() as $method ) {
+		if ( $class !== $method->class ) {
+			continue;
+		}
+		if ( ! method_exists( $parent, $method->name ) || ( new \ReflectionMethod( $parent, $method->name ) )->isPrivate() ) {
+			$missing[] = $parent . '::' . $method->name . '()';
+		}
+	}
+}
+
+echo empty( $missing ) ? 'ok' : 'missing or private: ' . implode( ', ', $missing );

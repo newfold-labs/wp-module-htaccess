@@ -657,6 +657,10 @@ class Updater {
 	 * the most recent pre-write state, avoiding filesystem bloat while ensuring
 	 * we can roll back the last change.
 	 *
+	 * No longer called by apply_managed_block(), which backs up the contents it
+	 * already read under the lock with refresh_backup_with(); kept with its
+	 * 1.1.0 signature so existing subclasses stay compatible.
+	 *
 	 * @since 1.0.0
 	 * @since 1.2.0 Only replaces the backup with contents that validate; never with an empty file.
 	 *
@@ -1387,7 +1391,8 @@ class Updater {
 	 * @return string
 	 */
 	public function read_complete_file( $path ) {
-		return $this->read_file( $path );
+		// Not read_file(): a subclass may override that with a plain read.
+		return $this->read_file_locked( $path );
 	}
 
 	/**

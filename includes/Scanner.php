@@ -543,6 +543,45 @@ class Scanner {
 	}
 
 	/**
+	 * Copy a file over another (overwrite).
+	 *
+	 * Unchanged from 1.1.0 and no longer used: restores write the validated
+	 * backup contents in place under the lock (Updater::write_locked()). This
+	 * is a plain, unlocked copy with no validation; kept for subclasses.
+	 *
+	 * @since 1.0.0
+	 * @deprecated 1.2.0 Use Updater::write_locked() for .htaccess.
+	 *
+	 * @param string $src Source path.
+	 * @param string $dst Destination path.
+	 * @return bool
+	 */
+	protected function copy_overwrite( $src, $dst ) {
+		// Prefer WP_Filesystem if available.
+		if ( function_exists( 'WP_Filesystem' ) ) {
+			global $wp_filesystem;
+
+			if ( ! $wp_filesystem ) {
+				require_once ABSPATH . 'wp-admin/includes/file.php';
+				WP_Filesystem();
+			}
+
+			if ( $wp_filesystem && is_object( $wp_filesystem ) ) {
+				$ok = $wp_filesystem->copy( $src, $dst, true, FS_CHMOD_FILE );
+				return (bool) $ok;
+			}
+		}
+
+		// Fallback to native copy + chmod.
+		$ok = copy( $src, $dst );
+		if ( $ok && function_exists( 'chmod' ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod
+			chmod( $dst, 0644 );
+		}
+		return (bool) $ok;
+	}
+
+	/**
 	 * List the single rolling .htaccess backup in the home directory.
 	 *
 	 * Filename: .htaccess.nfd-backup

@@ -1986,4 +1986,88 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			$this->assertFileDoesNotExist( $this->path . '.nfd-pending', $case );
 		}
 	}
+
+	/**
+	 * The refresh_single_backup() kept for 1.1.0 subclasses backs up the current file.
+	 *
+	 * @return void
+	 */
+	public function test_refresh_single_backup_still_backs_up_the_file() {
+		$this->assertTrue( $this->updater()->call( 'refresh_single_backup', $this->path ) );
+		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
+	}
+
+	/**
+	 * The apply_fragment_patches() kept for 1.1.0 subclasses collects the
+	 * fragments' patches and applies them.
+	 *
+	 * @return void
+	 */
+	public function test_apply_fragment_patches_still_applies_the_fragments_patches() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- Fragment interface impl in anonymous class
+		$fragment = new class() implements Fragment {
+			public function id() {
+				return 'patcher';
+			}
+			public function priority() {
+				return 100;
+			}
+			public function exclusive() {
+				return false;
+			}
+			public function is_enabled( $context ) {
+				return true;
+			}
+			public function render( $context ) {
+				return '';
+			}
+			public function patches( $context ) {
+				return array(
+					array(
+						'scope'       => 'full',
+						'pattern'     => '~^RewriteEngine On$~m',
+						'replacement' => "RewriteEngine On\nRewriteBase /",
+					),
+				);
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$patched = $this->updater()->call( 'apply_fragment_patches', self::GOOD, array( $fragment ), null );
+
+		$this->assertStringContainsString( "RewriteEngine On\nRewriteBase /\n", $patched );
+	}
+
+	/**
+	 * The Scanner::copy_overwrite() kept unchanged for 1.1.0 subclasses copies a file.
+	 *
+	 * @return void
+	 */
+	public function test_copy_overwrite_still_copies_a_file() {
+		$this->put( $this->backup_path(), self::GOOD );
+		$this->put( $this->path, '' );
+		$copy = new \ReflectionMethod( Scanner::class, 'copy_overwrite' );
+		$copy->setAccessible( true );
+
+		$this->assertTrue( $copy->invoke( $this->scanner(), $this->backup_path(), $this->path ) );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A subclass's read_file() override (e.g. a plain read) doesn't weaken
+	 * read_complete_file(), which the restore relies on for a full locked read.
+	 *
+	 * @return void
+	 */
+	public function test_read_complete_file_ignores_a_read_file_override() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class() extends Updater {
+			protected function read_file( $path ) {
+				return 'not the locked read';
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertSame( self::GOOD, $updater->read_complete_file( $this->path ) );
+	}
 }
