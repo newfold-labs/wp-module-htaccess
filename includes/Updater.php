@@ -22,7 +22,21 @@ class Updater {
 	 *
 	 * @var string
 	 */
-	private const READ_ONLY_ERROR = '.htaccess is not writable (read-only?); left as it is.';
+	private const READ_ONLY_ERROR = '.htaccess is not writable by this user (read-only, or owned by another user); left as it is.';
+
+	/**
+	 * Reason given when the module lock file is a symlink.
+	 *
+	 * @var string
+	 */
+	private const LOCK_LINK_ERROR = 'The module lock file (.htaccess.nfd-lock) is a symlink; not writing.';
+
+	/**
+	 * Reason given when a missing .htaccess is a dangling symlink.
+	 *
+	 * @var string
+	 */
+	private const DANGLING_LINK_ERROR = '.htaccess is a symlink to a missing file; not creating it.';
 
 	/**
 	 * Marker label used to bracket our managed section.
@@ -841,6 +855,14 @@ class Updater {
 			$this->last_error = '.htaccess does not exist.';
 			return false;
 		}
+		// A missing .htaccess is only created as a plain file here: a dangling
+		// symlink would have us create its target, wherever that is.
+		$existed = file_exists( $path );
+		if ( ! $existed && is_link( $path ) ) {
+			$this->leave_module_lock();
+			$this->last_error = self::DANGLING_LINK_ERROR;
+			return false;
+		}
 		// 'r+' unless creating on purpose: an update never recreates a file that
 		// disappeared meanwhile.
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
@@ -849,6 +871,16 @@ class Updater {
 			$this->leave_module_lock();
 			$this->last_error = 'Could not open .htaccess for writing.';
 			return false;
+		}
+		if ( ! $existed ) {
+			if ( ! $this->opened_path_itself( $fp, $path ) ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+				fclose( $fp );
+				$this->leave_module_lock();
+				$this->last_error = self::DANGLING_LINK_ERROR;
+				return false;
+			}
+			$this->match_folder_owner( $path );
 		}
 		// Fail closed: if the lock times out, or the filesystem can't lock at all,
 		// don't write. Without the lock a concurrent writer's change could be lost
@@ -888,11 +920,36 @@ class Updater {
 			return true;
 		}
 		$lock_path = rtrim( dirname( (string) $path ), "/\\ \t\n\r\0\x0B" ) . DIRECTORY_SEPARATOR . '.htaccess.nfd-lock';
+		// Never go through a symlink at the lock path: run as root, that could
+		// create (and hand over) a file somewhere else. PHP's fopen() follows
+		// symlinks, so this is checked before opening and again after (a link
+		// swapped in at that moment may get an empty file created, but nothing
+		// is locked, written or re-owned through it).
+		clearstatcache( true, $lock_path );
+		if ( is_link( $lock_path ) ) {
+			$this->last_error = self::LOCK_LINK_ERROR;
+			return false;
+		}
+		$existed = file_exists( $lock_path );
+		// A lock file this user can't write (e.g. created by another user) can
+		// still be locked through a read-only handle.
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
+		$mode = ( $existed && ! is_writable( $lock_path ) ) ? 'r' : 'c';
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
-		$fp = fopen( $lock_path, 'c' );
+		$fp = fopen( $lock_path, $mode );
 		if ( false === $fp ) {
 			$this->last_error = 'Could not open the module lock file (.htaccess.nfd-lock); not writing.';
 			return false;
+		}
+		// A symlink swapped in since the check above is refused too.
+		if ( ! $this->opened_path_itself( $fp, $lock_path ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			fclose( $fp );
+			$this->last_error = self::LOCK_LINK_ERROR;
+			return false;
+		}
+		if ( ! $existed ) {
+			$this->match_folder_owner( $lock_path );
 		}
 		$locked = $this->acquire_lock( $fp, LOCK_EX, $deadline );
 		if ( true !== $locked ) {
@@ -1311,10 +1368,22 @@ class Updater {
 		$path = (string) $path;
 		clearstatcache( true, $path );
 		if ( file_exists( $path ) ) {
-			$perms = fileperms( $path );
-			return false !== $perms && 0 !== ( $perms & 0222 ) && $this->process_can_write( $path );
+			return $this->has_write_bits( $path ) && $this->process_can_write( $path );
 		}
 		return $this->process_can_write( dirname( $path ) );
+	}
+
+	/**
+	 * Whether a file's mode has any write bit (none means made read-only on purpose).
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $path Existing file.
+	 * @return bool
+	 */
+	protected function has_write_bits( $path ) {
+		$perms = fileperms( $path );
+		return false !== $perms && 0 !== ( $perms & 0222 );
 	}
 
 	/**
@@ -1328,6 +1397,135 @@ class Updater {
 	protected function process_can_write( $path ) {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
 		return is_writable( $path );
+	}
+
+	/**
+	 * Give a file this module just created the owner and group of its folder,
+	 * when running as root (e.g. WP-CLI with --allow-root, or cron in a container).
+	 *
+	 * Otherwise the lock file, backup, pending-write note or a recreated
+	 * .htaccess would belong to root, and later updates by the site's own user
+	 * (web requests) couldn't open or replace them. Files that already existed
+	 * are never passed here, so an owner's choice is kept.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $file File this process created.
+	 * @return void
+	 */
+	protected function match_folder_owner( $file ) {
+		if ( ! $this->running_as_root() ) {
+			return;
+		}
+		clearstatcache( true, $file );
+		// Never a symlink: its target could be any file.
+		if ( is_link( $file ) ) {
+			return;
+		}
+		$uid = fileowner( dirname( (string) $file ) );
+		if ( false === $uid ) {
+			return;
+		}
+		$gid = $this->primary_group( $uid, dirname( (string) $file ) );
+		if ( false === $gid ) {
+			return;
+		}
+		if ( fileowner( $file ) !== $uid || filegroup( $file ) !== $gid ) {
+			$this->change_owner( $file, $uid, $gid );
+		}
+	}
+
+	/**
+	 * The primary group of a user (the group their own files get), or the
+	 * folder's group when it can't be looked up. On cPanel the site folder's
+	 * group is often the web server's (public_html is user:nobody), so the
+	 * folder's group (even a setgid one) is deliberately not used first.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param int    $uid User ID.
+	 * @param string $dir Folder to fall back to.
+	 * @return int|false
+	 */
+	protected function primary_group( $uid, $dir ) {
+		if ( function_exists( 'posix_getpwuid' ) ) {
+			$user = posix_getpwuid( (int) $uid );
+			if ( is_array( $user ) && isset( $user['gid'] ) ) {
+				return (int) $user['gid'];
+			}
+		}
+		return filegroup( $dir );
+	}
+
+	/**
+	 * Whether an open handle is the file at $path itself, not a symlink's target.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param resource $fp   Open handle.
+	 * @param string   $path Path it was opened by.
+	 * @return bool
+	 */
+	protected function opened_path_itself( $fp, $path ) {
+		$open = fstat( $fp );
+		clearstatcache( true, (string) $path );
+		$here = lstat( (string) $path );
+		if ( ! is_array( $open ) || ! is_array( $here ) ) {
+			return false;
+		}
+		return $open['dev'] === $here['dev'] && $open['ino'] === $here['ino'];
+	}
+
+	/**
+	 * Whether write_file_atomic() may replace $path.
+	 *
+	 * The backup and the pending-write note are this module's own files,
+	 * replaced by rename(), which needs the folder to be writable, not the
+	 * file: one left by another user (e.g. root via WP-CLI on an older version)
+	 * is still replaced. Only one with no write bits, made read-only on
+	 * purpose, is kept.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $path Target file.
+	 * @return bool
+	 */
+	protected function can_replace_by_rename( $path ) {
+		clearstatcache( true, $path );
+		if ( file_exists( $path ) && ! $this->has_write_bits( $path ) ) {
+			return false;
+		}
+		return $this->process_can_write( dirname( $path ) );
+	}
+
+	/**
+	 * Whether this process runs as root.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return bool
+	 */
+	protected function running_as_root() {
+		return function_exists( 'posix_geteuid' ) && 0 === posix_geteuid();
+	}
+
+	/**
+	 * Set a file's owner and group (best effort; never follows a symlink).
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $file File path.
+	 * @param int    $uid  Owner user ID.
+	 * @param int    $gid  Owner group ID.
+	 * @return void
+	 */
+	protected function change_owner( $file, $uid, $gid ) {
+		// lchown()/lchgrp() change a symlink itself, never its target. Failures
+		// (e.g. root squashed on NFS) are expected and not worth a warning.
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- best effort, see above.
+		@lchown( $file, $uid );
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- best effort, see above.
+		@lchgrp( $file, $gid );
 	}
 
 	/**
@@ -1427,6 +1625,7 @@ class Updater {
 	 * Write file contents atomically where possible.
 	 *
 	 * @since 1.0.0
+	 * @since 1.2.0 Refuses a target made read-only, or a folder it can't write in.
 	 *
 	 * @param string $path Destination path.
 	 * @param string $data Contents to write.
@@ -1436,8 +1635,7 @@ class Updater {
 		$path = (string) $path;
 		$tmp  = $path . '.tmp-' . uniqid( 'nfd', true );
 
-		// Do not replace a file the owner made read-only.
-		if ( ! $this->is_path_writable( $path ) ) {
+		if ( ! $this->can_replace_by_rename( $path ) ) {
 			return false;
 		}
 
@@ -1448,7 +1646,7 @@ class Updater {
 		}
 
 		// Write tmp file (binary, no truncation surprises).
-		$fp = fopen( $tmp, 'wb' );
+		$fp = fopen( $tmp, 'xb' );
 		if ( false === $fp ) {
 			return false;
 		}
@@ -1471,6 +1669,8 @@ class Updater {
 			$this->delete_quietly( $tmp );
 			return false;
 		}
+
+		$this->match_folder_owner( $tmp );
 
 		// Apply old mode to tmp (best effort).
 		if ( null !== $mode ) {

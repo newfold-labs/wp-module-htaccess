@@ -61,7 +61,9 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	public function tearDown(): void {
 		foreach ( (array) scandir( $this->dir ) as $name ) {
 			$file = $this->dir . DIRECTORY_SEPARATOR . $name;
-			if ( is_file( $file ) ) {
+			if ( is_link( $file ) ) {
+				unlink( $file ); // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- removing a test symlink.
+			} elseif ( is_file( $file ) ) {
 				chmod( $file, 0644 );
 				wp_delete_file( $file );
 			}
@@ -1761,7 +1763,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 
 		chmod( $this->path, 0444 );
 		$this->assertFalse( $as_root->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
-		$this->assertSame( '.htaccess is not writable (read-only?); left as it is.', $as_root->get_last_error() );
+		$this->assertSame( '.htaccess is not writable by this user (read-only, or owned by another user); left as it is.', $as_root->get_last_error() );
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 
 		chmod( $this->path, 0644 );
@@ -1802,7 +1804,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		);
 		chmod( $this->path, 0644 );
 		$this->assertFalse( $written );
-		$this->assertSame( array( '.htaccess is not writable (read-only?); left as it is.' ), $reasons );
+		$this->assertSame( array( '.htaccess is not writable by this user (read-only, or owned by another user); left as it is.' ), $reasons );
 
 		// A guard that declines is a decision, not a refusal.
 		list( $written, $reasons ) = $this->collect_refusals(
@@ -1980,7 +1982,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			$this->put( $this->path, self::GOOD );
 
 			$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ), $case );
-			$this->assertSame( '.htaccess is not writable (read-only?); left as it is.', $updater->get_last_error(), $case );
+			$this->assertSame( '.htaccess is not writable by this user (read-only, or owned by another user); left as it is.', $updater->get_last_error(), $case );
 			$this->assertSame( self::GOOD, $this->get( $this->path ), $case );
 
 			chmod( $this->path, 0644 );
@@ -2142,5 +2144,320 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertFileExists( $this->path );
 		$this->assertSame( '', $this->get( $this->path ) );
 		$this->assertFileDoesNotExist( $this->path . '.nfd-pending' );
+	}
+
+	/**
+	 * Updater that records which files it would hand to the folder's owner.
+	 *
+	 * @return Updater
+	 */
+	private function owner_recording_updater() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		return new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+
+			/**
+			 * Files passed to match_folder_owner().
+			 *
+			 * @var string[]
+			 */
+			public $owned = array();
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function match_folder_owner( $file ) {
+				$this->owned[] = basename( preg_replace( '/\.tmp-.*$/', '.tmp', $file ) );
+			}
+			protected function scan_for_issues() {
+				return false; // Healthy: no loopback request in tests.
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+	}
+
+	/**
+	 * Files the module creates (lock file, backup and pending note via their
+	 * tmp files) go to the folder's owner, so a root-run WP-CLI doesn't leave
+	 * root-owned files the site's user can't open later. An existing
+	 * .htaccess keeps its owner.
+	 *
+	 * @return void
+	 */
+	public function test_files_the_module_creates_go_to_the_folders_owner() {
+		$updater = $this->owner_recording_updater();
+
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+
+		$this->assertContains( '.htaccess.nfd-lock', $updater->owned );
+		$this->assertContains( '.htaccess.nfd-backup.tmp', $updater->owned );
+		$this->assertContains( '.htaccess.nfd-pending.tmp', $updater->owned );
+		$this->assertNotContains( '.htaccess', $updater->owned );
+
+		// The lock file now exists, so a second update leaves it alone.
+		$updater->owned = array();
+		$this->assertTrue( $updater->apply_managed_block( self::BODY . "\n# changed", 'example.com', '1.1.1' ) );
+		$this->assertNotContains( '.htaccess.nfd-lock', $updater->owned );
+	}
+
+	/**
+	 * A .htaccess recreated by a restore goes to the folder's owner too.
+	 *
+	 * @return void
+	 */
+	public function test_a_recreated_htaccess_goes_to_the_folders_owner() {
+		wp_delete_file( $this->path );
+		$updater = $this->owner_recording_updater();
+
+		$this->assertTrue( $updater->write_locked( $this->path, self::GOOD, null, true ) );
+		$this->assertContains( '.htaccess', $updater->owned );
+	}
+
+	/**
+	 * A lock file this user can't write (e.g. left by another user) is still
+	 * locked through a read-only handle, so updates keep working.
+	 *
+	 * @return void
+	 */
+	public function test_a_lock_file_this_user_cannot_write_is_still_used() {
+		if ( function_exists( 'posix_geteuid' ) && 0 === posix_geteuid() ) {
+			$this->markTestSkipped( 'Root can write any file.' );
+		}
+		$lock = dirname( $this->path ) . '/.htaccess.nfd-lock';
+		$this->put( $lock, '' );
+		chmod( $lock, 0444 );
+
+		$this->assertTrue( $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
+	}
+
+	/**
+	 * A backup this user can't write but that has write bits (e.g. left by
+	 * root via WP-CLI on 1.1.0) is still replaced by rename; one made
+	 * read-only on purpose (no write bits) is kept and the update refused.
+	 *
+	 * @return void
+	 */
+	public function test_a_backup_left_by_another_user_is_still_replaced() {
+		$backup = $this->backup_path();
+		$this->put( $backup, self::GOOD );
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path, $backup ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+
+			/**
+			 * Backup file, owned by "another user".
+			 *
+			 * @var string
+			 */
+			private $backup;
+			public function __construct( $test_path, $backup ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+				$this->backup    = $backup;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function scan_for_issues() {
+				return false;
+			}
+			protected function process_can_write( $path ) {
+				return $path === $this->backup ? false : parent::process_can_write( $path );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ), $updater->get_last_error() );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
+
+		$before = $this->get( $this->path );
+		chmod( $backup, 0444 );
+		$this->assertFalse( $updater->apply_managed_block( self::BODY . "\n# changed", 'example.com', '1.1.1' ) );
+		$this->assertSame( 'Could not refresh the backup; .htaccess was not changed.', $updater->get_last_error() );
+		$this->assertSame( $before, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A symlink at the lock path is never followed (run as root, that could
+	 * create or hand over a file elsewhere): the update is refused.
+	 *
+	 * @return void
+	 */
+	public function test_a_symlinked_lock_file_is_refused() {
+		$elsewhere = $this->dir . '-elsewhere';
+		symlink( $elsewhere, dirname( $this->path ) . '/.htaccess.nfd-lock' );
+		$updater = $this->updater();
+
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( 'The module lock file (.htaccess.nfd-lock) is a symlink; not writing.', $updater->get_last_error() );
+		$this->assertFileDoesNotExist( $elsewhere );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * Restoring a missing .htaccess never creates a dangling symlink's target.
+	 *
+	 * @return void
+	 */
+	public function test_a_dangling_htaccess_symlink_is_not_followed() {
+		$elsewhere = $this->dir . '-elsewhere';
+		wp_delete_file( $this->path );
+		symlink( $elsewhere, $this->path );
+		$updater = $this->updater();
+
+		$this->assertFalse( $updater->write_locked( $this->path, self::GOOD, null, true ) );
+		$this->assertSame( '.htaccess is a symlink to a missing file; not creating it.', $updater->get_last_error() );
+		$this->assertFileDoesNotExist( $elsewhere );
+	}
+
+	/**
+	 * As root, a created file gets the folder owner and that user's primary
+	 * group when they differ; a symlink is never touched.
+	 *
+	 * @return void
+	 */
+	public function test_match_folder_owner_uses_the_folder_owner_and_skips_symlinks() {
+		$dir  = dirname( $this->path );
+		$file = $dir . '/created-file';
+		$this->put( $file, '' );
+		// The site user's primary group differs from the file's group here, so
+		// the file must be handed over.
+		$other_gid = filegroup( $file ) + 1;
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $other_gid ) extends Updater {
+			/**
+			 * Group to report as the folder owner's primary group.
+			 *
+			 * @var int
+			 */
+			private $gid;
+
+			/**
+			 * Calls to change_owner().
+			 *
+			 * @var array[]
+			 */
+			public $changes = array();
+			public function __construct( $gid ) {
+				parent::__construct();
+				$this->gid = $gid;
+			}
+			protected function running_as_root() {
+				return true;
+			}
+			protected function primary_group( $uid, $dir ) {
+				return $this->gid;
+			}
+			protected function change_owner( $file, $uid, $gid ) {
+				$this->changes[] = array( $file, $uid, $gid );
+			}
+			public function match( $file ) {
+				$this->match_folder_owner( $file );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$updater->match( $file );
+		$this->assertSame( array( array( $file, fileowner( $dir ), $other_gid ) ), $updater->changes );
+
+		// A (dangling) symlink: its target could be any file.
+		$link = $dir . '/created-link';
+		symlink( $dir . '/nowhere', $link );
+		$updater->changes = array();
+		$updater->match( $link );
+		$this->assertSame( array(), $updater->changes );
+	}
+
+	/**
+	 * A handle opened through a symlink is told apart from the path itself.
+	 *
+	 * @return void
+	 */
+	public function test_opened_path_itself_tells_a_symlink_apart() {
+		$link = dirname( $this->path ) . '/link-to-htaccess';
+		symlink( $this->path, $link );
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- exposes a protected method
+		$updater = new class() extends Updater {
+			public function is_itself( $fp, $path ) {
+				return $this->opened_path_itself( $fp, $path );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- test handles.
+		$direct  = fopen( $this->path, 'rb' );
+		$through = fopen( $link, 'rb' );
+
+		$this->assertTrue( $updater->is_itself( $direct, $this->path ) );
+		$this->assertFalse( $updater->is_itself( $through, $link ) );
+		fclose( $direct );
+		fclose( $through );
+		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+	}
+
+	/**
+	 * A symlink swapped in between the checks and fopen() is caught after
+	 * opening, for the lock file and for a .htaccess being created.
+	 *
+	 * @return void
+	 */
+	public function test_a_symlink_swapped_in_while_opening_is_refused() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$swapped = new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+
+			/**
+			 * Which opened path to report as a symlink.
+			 *
+			 * @var string
+			 */
+			public $swapped = '';
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function opened_path_itself( $fp, $path ) {
+				return basename( $path ) !== $this->swapped && parent::opened_path_itself( $fp, $path );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$swapped->swapped = '.htaccess.nfd-lock';
+		$this->assertFalse( $swapped->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( 'The module lock file (.htaccess.nfd-lock) is a symlink; not writing.', $swapped->get_last_error() );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+
+		wp_delete_file( $this->path );
+		$swapped->swapped = '.htaccess';
+		$this->assertFalse( $swapped->write_locked( $this->path, self::GOOD, null, true ) );
+		$this->assertSame( '.htaccess is a symlink to a missing file; not creating it.', $swapped->get_last_error() );
+		$this->assertSame( '', $this->get( $this->path ) );
+		$this->assertFileDoesNotExist( $this->path . '.nfd-pending' );
+
+		// The module lock was released: the next write goes through.
+		$swapped->swapped = '';
+		$this->assertTrue( $swapped->write_locked( $this->path, self::GOOD, null, true ) );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 	}
 }
