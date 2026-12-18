@@ -2460,4 +2460,405 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertTrue( $swapped->write_locked( $this->path, self::GOOD, null, true ) );
 		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 	}
+
+	/**
+	 * Updater that records the write steps and can pretend to run as root.
+	 *
+	 * @param bool          $root     Whether to act as root.
+	 * @param callable|null $on_tmp   Called with the tmp path once it is written (before its mode is set).
+	 * @param bool|null     $sync_ok  What syncing the live file reports (null: really sync).
+	 * @param array         $options  'fail_write': the write fails and the previous contents are put back;
+	 *                                'foreign_folder': report the folder as another user's.
+	 * @return Updater
+	 */
+	private function step_recording_updater( $root = false, $on_tmp = null, $sync_ok = null, $options = array() ) {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		return new class( $this->path, $root, $on_tmp, $sync_ok, $options ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+
+			/**
+			 * Whether to act as root.
+			 *
+			 * @var bool
+			 */
+			private $root;
+
+			/**
+			 * Tmp file hook.
+			 *
+			 * @var callable|null
+			 */
+			private $on_tmp;
+
+			/**
+			 * Result to report for syncing the live file.
+			 *
+			 * @var bool|null
+			 */
+			private $sync_ok;
+
+			/**
+			 * Test options.
+			 *
+			 * @var array
+			 */
+			private $options;
+
+			/**
+			 * Steps taken, in order.
+			 *
+			 * @var string[]
+			 */
+			public $steps = array();
+			public function __construct( $test_path, $root, $on_tmp, $sync_ok, $options ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+				$this->root      = $root;
+				$this->on_tmp    = $on_tmp;
+				$this->sync_ok   = $sync_ok;
+				$this->options   = $options;
+			}
+			protected function owns_folder_of( $fp, $file ) {
+				return empty( $this->options['foreign_folder'] ) && parent::owns_folder_of( $fp, $file );
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function scan_for_issues() {
+				return false;
+			}
+			protected function running_as_root() {
+				return $this->root;
+			}
+			protected function change_owner( $file, $uid, $gid ) {
+				// Not really root: nothing to hand over.
+			}
+			protected function is_complete_tmp_file( $tmp, $data ) {
+				$complete = parent::is_complete_tmp_file( $tmp, $data );
+				if ( $this->on_tmp ) {
+					call_user_func( $this->on_tmp, $tmp );
+				}
+				return $complete;
+			}
+			protected function write_handle( $fp, $data, $previous = null ) {
+				$this->steps[] = 'write .htaccess';
+				if ( ! empty( $this->options['fail_write'] ) ) {
+					$this->put_handle( $fp, (string) $previous );
+					return false;
+				}
+				return parent::write_handle( $fp, $data, $previous );
+			}
+			protected function sync_handle( $fp ) {
+				$path          = stream_get_meta_data( $fp )['uri'];
+				$this->steps[] = 'sync ' . basename( preg_replace( '/\.tmp-.*$/', '.tmp', $path ) );
+				return ( null === $this->sync_ok || '.htaccess' !== basename( $path ) ) ? parent::sync_handle( $fp ) : $this->sync_ok;
+			}
+			protected function sync_folder( $dir ) {
+				$this->steps[] = 'sync folder';
+				parent::sync_folder( $dir );
+			}
+			protected function delete_quietly( $file ) {
+				$this->steps[] = 'delete ' . basename( $file );
+				parent::delete_quietly( $file );
+			}
+			public function call( $method, ...$args ) {
+				return $this->$method( ...$args );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+	}
+
+	/**
+	 * As root, a tmp file swapped for a symlink (the site's user owns the
+	 * folder) never makes root change the permissions of the link's target:
+	 * the mode is set when the file is created, not by chmod() afterwards.
+	 *
+	 * @return void
+	 */
+	public function test_as_root_a_swapped_tmp_file_cannot_redirect_a_chmod() {
+		$victim = dirname( $this->path ) . '/victim';
+		$this->put( $victim, 'not yours' );
+		chmod( $victim, 0600 );
+		$this->put( $this->backup_path(), self::GOOD );
+		chmod( $this->backup_path(), 0644 );
+		$swap = function ( $tmp ) use ( $victim ) {
+			if ( false !== strpos( $tmp, '.nfd-backup.tmp-' ) ) {
+				wp_delete_file( $tmp );
+				symlink( $victim, $tmp );
+			}
+		};
+
+		$this->step_recording_updater( true, $swap )->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+
+		clearstatcache();
+		$this->assertSame( 0600, fileperms( $victim ) & 0777 );
+	}
+
+	/**
+	 * As root, a replaced backup or note keeps the old file's permissions
+	 * (set through the umask), and the umask is put back afterwards.
+	 *
+	 * @return void
+	 */
+	public function test_as_root_a_replaced_backup_keeps_its_permissions() {
+		$this->put( $this->backup_path(), self::GOOD );
+		chmod( $this->backup_path(), 0640 );
+		$umask = umask();
+
+		$this->assertTrue( $this->step_recording_updater( true )->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+
+		clearstatcache();
+		$this->assertSame( 0640, fileperms( $this->backup_path() ) & 0777 );
+		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
+		$this->assertSame( $umask, umask() );
+	}
+
+	/**
+	 * A symlink planted at the tmp path (fopen() follows a dangling one even
+	 * in 'x' mode) gets nothing written through it.
+	 *
+	 * @return void
+	 */
+	public function test_nothing_is_written_through_a_planted_tmp_symlink() {
+		$victim = dirname( $this->path ) . '/victim';
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $victim ) extends Updater {
+			/**
+			 * Where the planted link points.
+			 *
+			 * @var string
+			 */
+			private $victim;
+			public function __construct( $victim ) {
+				parent::__construct();
+				$this->victim = $victim;
+			}
+			protected function create_tmp_file( $tmp, $mode ) {
+				symlink( $this->victim, $tmp );
+				return parent::create_tmp_file( $tmp, $mode );
+			}
+			public function write( $path, $data ) {
+				return $this->write_file_atomic( $path, $data );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertFalse( $updater->write( $this->backup_path(), self::GOOD ) );
+		$this->assertSame( '', $this->get( $victim ) );
+		$this->assertFileDoesNotExist( $this->backup_path() );
+		$this->assertSame( array( '.', '..', '.htaccess', 'victim' ), scandir( $this->dir ) );
+	}
+
+	/**
+	 * The pending-write note is on disk before .htaccess is written, and is
+	 * removed only after the new .htaccess is synced to disk.
+	 *
+	 * @return void
+	 */
+	public function test_the_pending_note_and_the_write_are_synced_in_order() {
+		$updater = $this->step_recording_updater();
+
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+
+		$steps = $updater->steps;
+		$at    = function ( $step, $from = 0 ) use ( $steps ) {
+			$index = array_search( $step, array_slice( $steps, $from, null, true ), true );
+			$this->assertNotFalse( $index, "Missing step: $step" );
+			return $index;
+		};
+
+		$note_synced  = $at( 'sync .htaccess.nfd-pending.tmp' );
+		$note_renamed = $at( 'sync folder', $note_synced );
+		$write        = $at( 'write .htaccess', $note_renamed );
+		$live_synced  = $at( 'sync .htaccess', $write );
+		$at( 'delete .htaccess.nfd-pending', $live_synced );
+		if ( function_exists( 'fsync' ) ) {
+			$this->assertFileDoesNotExist( $this->path . '.nfd-pending' );
+		}
+	}
+
+	/**
+	 * If the new .htaccess can't be synced, the note stays; the next run
+	 * checks the file against it, clears it and carries on.
+	 *
+	 * @return void
+	 */
+	public function test_an_unsynced_write_keeps_the_note_until_checked() {
+		$this->assertTrue( $this->step_recording_updater( false, null, false )->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertFileExists( $this->path . '.nfd-pending' );
+
+		$this->assertTrue( $this->step_recording_updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertFileDoesNotExist( $this->path . '.nfd-pending' );
+		$this->assertTrue( $this->step_recording_updater()->apply_managed_block( self::BODY . "\n# changed", 'example.com', '1.1.1' ) );
+		$this->assertStringContainsString( '# changed', $this->get( $this->path ) );
+	}
+
+	/**
+	 * As root, a backup that is a symlink is not read (it could point at a
+	 * file the site's user can't read), so it is never restored. Other users
+	 * read it as before.
+	 *
+	 * @return void
+	 */
+	public function test_as_root_a_symlinked_backup_is_not_read() {
+		$target = dirname( $this->path ) . '/elsewhere';
+		$this->put( $target, self::GOOD );
+		symlink( $target, $this->backup_path() );
+
+		$this->assertSame( '', $this->step_recording_updater( true )->read_backup_file( $this->backup_path() ) );
+		$this->assertSame( self::GOOD, $this->step_recording_updater( false )->read_backup_file( $this->backup_path() ) );
+
+		$this->put( $this->path, '' );
+		$result = $this->scanner( null, 200, $this->step_recording_updater( true ) )->force_restore_latest_backup( $this->context( 'https://example.com' ), array(), '1.1.1' );
+		$this->assertFalse( $result['restored'] );
+		$this->assertSame( '', $this->get( $this->path ) );
+	}
+
+	/**
+	 * A restore or rollback (no deadline from the caller) waits for the module
+	 * lock and the file lock within one budget, not one each.
+	 *
+	 * @return void
+	 */
+	public function test_a_restore_takes_both_locks_within_one_budget() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class() extends Updater {
+			/**
+			 * Deadlines each lock was given.
+			 *
+			 * @var array
+			 */
+			public $deadlines = array();
+			protected function enter_module_lock( $path, $deadline = null ) {
+				$this->deadlines['module'] = $deadline;
+				return parent::enter_module_lock( $path, $deadline );
+			}
+			protected function acquire_lock( $fp, $operation, $deadline = null ) {
+				if ( LOCK_EX === $operation ) {
+					$this->deadlines['file'] = $deadline;
+				}
+				return parent::acquire_lock( $fp, $operation, $deadline );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+		$before = microtime( true );
+
+		$this->assertTrue( $updater->write_locked( $this->path, self::GOOD ) );
+
+		$this->assertIsFloat( $updater->deadlines['module'] );
+		$this->assertSame( $updater->deadlines['module'], $updater->deadlines['file'] );
+		$this->assertLessThanOrEqual( $before + 3.5, $updater->deadlines['module'] );
+	}
+
+	/**
+	 * A process that doesn't own the folder (e.g. root without the posix
+	 * extension) doesn't chmod() by path either: the folder's owner could
+	 * swap the tmp file for a symlink.
+	 *
+	 * @return void
+	 */
+	public function test_no_chmod_by_path_in_a_folder_someone_else_owns() {
+		$victim = dirname( $this->path ) . '/victim';
+		$this->put( $victim, 'not yours' );
+		chmod( $victim, 0600 );
+		$this->put( $this->backup_path(), self::GOOD );
+		chmod( $this->backup_path(), 0644 );
+		$swap = function ( $tmp ) use ( $victim ) {
+			if ( false !== strpos( $tmp, '.nfd-backup.tmp-' ) ) {
+				wp_delete_file( $tmp );
+				symlink( $victim, $tmp );
+			}
+		};
+
+		$this->step_recording_updater( false, $swap, null, array( 'foreign_folder' => true ) )->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+
+		clearstatcache();
+		$this->assertSame( 0600, fileperms( $victim ) & 0777 );
+	}
+
+	/**
+	 * In its own folder, a normal user still keeps the replaced backup's mode.
+	 *
+	 * @return void
+	 */
+	public function test_a_replaced_backup_keeps_its_permissions() {
+		$this->put( $this->backup_path(), self::GOOD );
+		chmod( $this->backup_path(), 0640 );
+
+		$this->assertTrue( $this->step_recording_updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+
+		clearstatcache();
+		$this->assertSame( 0640, fileperms( $this->backup_path() ) & 0777 );
+	}
+
+	/**
+	 * As root, a pending-write note that is a symlink is not read (it could
+	 * point at a file the site's user can't read); other users read it as before.
+	 *
+	 * @return void
+	 */
+	public function test_as_root_a_symlinked_pending_note_is_not_read() {
+		$target = dirname( $this->path ) . '/elsewhere';
+		$this->put( $target, hash( 'sha256', self::GOOD ) );
+		symlink( $target, $this->path . '.nfd-pending' );
+
+		$this->assertFalse( $this->step_recording_updater( true )->call( 'read_pending_note', $this->path . '.nfd-pending' ) );
+		$this->assertSame( hash( 'sha256', self::GOOD ), $this->step_recording_updater()->call( 'read_pending_note', $this->path . '.nfd-pending' ) );
+		$this->assertNull( $this->step_recording_updater( true )->call( 'read_pending_note', $this->path . '.nfd-missing' ) );
+
+		$root = $this->step_recording_updater( true );
+		$this->assertFalse( $root->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A note left by a write that did finish is cleared only after the file
+	 * is synced to disk; if that sync fails, the note stays.
+	 *
+	 * @return void
+	 */
+	public function test_a_finished_writes_note_is_cleared_only_after_a_sync() {
+		$this->put( $this->path . '.nfd-pending', hash( 'sha256', self::GOOD ) );
+		$updater = $this->step_recording_updater();
+
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$cleared = array_search( 'delete .htaccess.nfd-pending', $updater->steps, true );
+		$this->assertNotFalse( $cleared );
+		$this->assertSame( 'sync .htaccess', $updater->steps[ $cleared - 1 ] );
+
+		$this->put( $this->path, self::GOOD );
+		$this->put( $this->path . '.nfd-pending', hash( 'sha256', self::GOOD ) );
+		$unsynced = $this->step_recording_updater( false, null, false );
+		$unsynced->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+		$this->assertNotContains( 'delete .htaccess.nfd-pending', $unsynced->steps );
+	}
+
+	/**
+	 * After a failed write is put back, the note goes only once the put-back
+	 * contents are synced to disk.
+	 *
+	 * @return void
+	 */
+	public function test_a_put_back_is_synced_before_the_note_goes() {
+		$updater = $this->step_recording_updater( false, null, null, array( 'fail_write' => true ) );
+
+		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+		$this->assertFileDoesNotExist( $this->path . '.nfd-pending' );
+		$cleared = array_search( 'delete .htaccess.nfd-pending', $updater->steps, true );
+		$this->assertSame( 'sync .htaccess', $updater->steps[ $cleared - 1 ] );
+
+		$unsynced = $this->step_recording_updater( false, null, false, array( 'fail_write' => true ) );
+		$this->assertFalse( $unsynced->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertFileExists( $this->path . '.nfd-pending' );
+
+		// The file matches the backup, so the next run clears the note and writes.
+		$this->assertTrue( $this->step_recording_updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertFileDoesNotExist( $this->path . '.nfd-pending' );
+	}
 }

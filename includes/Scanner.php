@@ -471,7 +471,7 @@ class Scanner {
 		// restore exactly the contents that were validated (not a second read).
 		// The backup is read under a shared lock and must be read in full: a
 		// short read can end on a valid boundary and still pass validation.
-		$backup_raw = (string) $this->updater->read_complete_file( $src );
+		$backup_raw = (string) $this->updater->read_backup_file( $src );
 		if ( ! $this->is_restorable_backup( $backup_raw ) ) {
 			$this->refuse_restore( $result, 'Backup is empty or invalid; not restoring.' );
 			return $result;
