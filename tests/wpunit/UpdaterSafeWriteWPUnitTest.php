@@ -3306,4 +3306,49 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertSame( '', $root->read_backup_file( $this->backup_path() ) );
 		$this->assertSame( '', $root->get_last_error() );
 	}
+
+	/**
+	 * A backup is never more readable than .htaccess itself, as root or not
+	 * (the owner can always read and write it); a stricter backup stays so.
+	 *
+	 * @return void
+	 */
+	public function test_a_backup_is_never_more_readable_than_its_source() {
+		$cases = array(
+			// .htaccess mode, existing backup mode (null: none), expected backup mode.
+			array( 0600, null, 0600 ),
+			array( 0640, null, 0640 ),
+			array( 0644, null, 0644 ),
+			array( 0640, 0644, 0640 ),
+			array( 0644, 0600, 0600 ),
+			array( 0444, null, 0644 ),
+		);
+		foreach ( array( false, true ) as $root ) {
+			foreach ( $cases as $i => list( $source, $backup, $expected ) ) {
+				chmod( $this->path, 0644 );
+				$this->put( $this->path, self::GOOD );
+				chmod( $this->path, $source );
+				wp_delete_file( $this->backup_path() );
+				if ( null !== $backup ) {
+					$this->put( $this->backup_path(), self::GOOD );
+					chmod( $this->backup_path(), $backup );
+				}
+				// A read-only .htaccess isn't updated, so back it up directly.
+				$updater = $this->step_recording_updater( $root );
+				$this->assertTrue( $updater->call( 'refresh_backup_with', $this->path ), "root=$root case $i" );
+				clearstatcache();
+				$this->assertSame( $expected, fileperms( $this->backup_path() ) & 0777, "root=$root case $i" );
+			}
+		}
+
+		// As root, a root-owned backup is made readable for the site's user only
+		// as far as .htaccess allows.
+		chmod( $this->path, 0644 );
+		$this->put( $this->path, self::GOOD );
+		chmod( $this->path, 0600 );
+		chmod( $this->backup_path(), 0600 );
+		$this->step_recording_updater( true, null, null, array( 'root_owned' => array( '.htaccess.nfd-backup' ) ) )->call( 'refresh_backup_with', $this->path );
+		clearstatcache();
+		$this->assertSame( 0600, fileperms( $this->backup_path() ) & 0777 );
+	}
 }

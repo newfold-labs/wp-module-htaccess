@@ -722,7 +722,9 @@ class Updater {
 	 *
 	 * @since 1.0.0
 	 * @since 1.2.0 Only replaces the backup with contents that validate; never with an empty file.
-	 *              Reads .htaccess with read_file_locked(), so a read_file() override no longer applies.
+	 *              Reads .htaccess with read_file_locked() and writes the backup with
+	 *              write_file_atomic_capped(), so read_file() and write_file_atomic()
+	 *              overrides no longer apply.
 	 *
 	 * @param string $path Htaccess file path.
 	 * @return bool True if the backup is up to date (or was kept), false on failure.
@@ -741,6 +743,9 @@ class Updater {
 	 * @param bool          $validated Whether $current already passed is_safe_base().
 	 * @param resource|null $fp        The locked .htaccess handle $current was read from, if any.
 	 * @return bool True if the backup is up to date (or was kept), false on failure.
+	 *
+	 * The backup is written with write_file_atomic_capped(), never more
+	 * readable than .htaccess, so a write_file_atomic() override doesn't apply.
 	 */
 	protected function refresh_backup_with( $path, $current = null, $validated = false, $fp = null ) {
 		$backup = $this->get_backup_path( $path );
@@ -775,8 +780,12 @@ class Updater {
 			return false;
 		}
 
-		// Overwrite or create the single backup with the latest contents.
-		return $this->write_file_atomic( $backup, $current );
+		// Overwrite or create the single backup with the latest contents, never
+		// more readable than .htaccess itself (owner-only if that's unknown).
+		clearstatcache( true, (string) $path );
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- an unknown mode falls back to owner-only.
+		$source = null !== $fp ? fstat( $fp ) : @stat( (string) $path );
+		return $this->write_file_atomic_capped( $backup, $current, is_array( $source ) ? (int) $source['mode'] : 0600 );
 	}
 
 
@@ -2043,6 +2052,21 @@ class Updater {
 	 * @return bool True on success.
 	 */
 	protected function write_file_atomic( $path, $data ) {
+		return $this->write_file_atomic_capped( $path, $data, null );
+	}
+
+	/**
+	 * Write file contents atomically, never more readable than $max_mode allows.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string   $path     Destination path.
+	 * @param string   $data     Contents to write.
+	 * @param int|null $max_mode Mode whose group and others' bits the file may not exceed
+	 *                           (its owner can always read and write it), or null for no cap.
+	 * @return bool True on success.
+	 */
+	protected function write_file_atomic_capped( $path, $data, $max_mode ) {
 		$path = (string) $path;
 		if ( ! $this->can_replace_by_rename( $path ) ) {
 			return false;
@@ -2060,11 +2084,15 @@ class Updater {
 		if ( file_exists( $path ) && ! is_link( $path ) ) {
 			$mode = fileperms( $path );
 			// As root, one left root-owned (e.g. no posix extension, umask 077)
-			// must become readable by the site's user, or restores would refuse
-			// it (see is_safe_to_read_as_root()). Its contents passed that check.
+			// is made readable by the site's user, so restores can use it (see
+			// is_safe_to_read_as_root()), unless a cap below forbids that.
 			if ( $this->running_as_root() && 0 === $this->owner_of( $path ) ) {
 				$mode |= 0044;
 			}
+		}
+		// The cap wins over both (e.g. a backup never more readable than its source).
+		if ( null !== $max_mode ) {
+			$mode = ( ( null === $mode ? 0644 : $mode & 0777 ) & ( (int) $max_mode & 0066 ) ) | 0600;
 		}
 
 		// Write tmp file (binary, no truncation surprises).
@@ -2080,6 +2108,15 @@ class Updater {
 			$this->delete_quietly( $tmp );
 			return false;
 		}
+		// Set the mode before anything is written, so the contents are never
+		// more readable than intended. As root it was set when the file was
+		// created (see create_tmp_file()). chmod() goes by path and follows
+		// symlinks, so it is safe only in a folder no one else can swap the
+		// tmp file in: one this user owns.
+		if ( null !== $mode && ! $this->running_as_root() && $this->owns_folder_of( $fp, $tmp ) ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			chmod( $tmp, $mode & 0777 );
+		}
 		$bytes = fwrite( $fp, (string) $data );
 		// A short write (e.g. a full disk) would leave a truncated backup.
 		if ( strlen( (string) $data ) !== $bytes ) {
@@ -2087,9 +2124,6 @@ class Updater {
 			$this->delete_quietly( $tmp );
 			return false;
 		}
-		// chmod() goes by path and follows symlinks, so it is safe only in a
-		// folder no one else can swap the tmp file in: one this user owns.
-		$may_chmod = null !== $mode && ! $this->running_as_root() && $this->owns_folder_of( $fp, $tmp );
 		// Every step must succeed, and the tmp file must hold all of $data,
 		// before it may replace the target.
 		// Synced to disk where PHP can (8.1+): a sync that fails counts as a
@@ -2099,13 +2133,6 @@ class Updater {
 		if ( ! $flushed || ! $closed || ! $this->is_complete_tmp_file( $tmp, (string) $data ) ) {
 			$this->delete_quietly( $tmp );
 			return false;
-		}
-
-		// Apply old mode to tmp (best effort). As root the mode was set when
-		// the file was created instead (see create_tmp_file()).
-		if ( $may_chmod ) {
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-			chmod( $tmp, $mode & 0777 );
 		}
 
 		// Atomic replace (the tmp file sits in the same directory, and PHP's
@@ -2125,7 +2152,7 @@ class Updater {
 	 * Create write_file_atomic()'s tmp file, failing if anything is already there.
 	 *
 	 * As root the tmp file is created with its final permissions already set
-	 * (the target's, or 0644 for a new file; through the umask) rather than
+	 * (the given mode, or 0644 for a new file; through the umask) rather than
 	 * chmod()-ed afterwards: chmod() goes
 	 * by path and follows symlinks, and the site's user owns the folder, so
 	 * they could swap the tmp file for a symlink and have root change the
@@ -2147,9 +2174,10 @@ class Updater {
 		if ( ! $this->running_as_root() ) {
 			return $this->open_new_file( $tmp, $open );
 		}
-		// As root, a new backup or note gets 0644 whatever root's umask is: if
-		// it ends up root-owned (no posix extension), the site's user must
-		// still be able to read it (see is_safe_to_read_as_root()).
+		// As root, a new file with no mode given (the pending note; a backup
+		// always gets one, capped by .htaccess) is 0644 whatever root's umask
+		// is: if it ends up root-owned (no posix extension), the site's user
+		// must still be able to read it (see is_safe_to_read_as_root()).
 		if ( null === $mode ) {
 			$mode = 0644;
 		}
