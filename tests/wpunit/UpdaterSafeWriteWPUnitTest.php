@@ -1393,6 +1393,8 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertFalse( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
 		$this->assertStringContainsString( 'replaced by another writer during the write', $updater->get_last_error() );
 		$this->assertSame( $theirs, $this->get( $this->path ) );
+		// The backup holds the validated contents read before the write.
+		$this->assertSame( self::GOOD, $this->get( $this->backup_path() ) );
 	}
 
 	/**

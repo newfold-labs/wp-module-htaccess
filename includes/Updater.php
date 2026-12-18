@@ -192,7 +192,9 @@ class Updater {
 		}
 
 		// A writer that replaces the file by rename() leaves us holding the old
-		// inode: writing it would change nothing live and back up stale contents.
+		// inode: writing it would change nothing live (or back up stale contents).
+		// If that happens after this check, the write is reported as failed and
+		// the backup holds the validated contents read before the write.
 		if ( ! $this->is_same_file( $fp, $path ) ) {
 			$this->release_lock( $fp );
 			$this->last_error = '.htaccess was replaced by another writer while we waited; will retry on the next run.';
