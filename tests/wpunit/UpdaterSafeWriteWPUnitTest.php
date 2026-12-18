@@ -2162,7 +2162,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			private $test_path;
 
 			/**
-			 * Files passed to match_folder_owner().
+			 * Files created through open_new_file().
 			 *
 			 * @var string[]
 			 */
@@ -2174,8 +2174,9 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			protected function get_htaccess_path() {
 				return $this->test_path;
 			}
-			protected function match_folder_owner( $file ) {
+			protected function open_new_file( $file, $open ) {
 				$this->owned[] = basename( preg_replace( '/\.tmp-.*$/', '.tmp', $file ) );
+				return parent::open_new_file( $file, $open );
 			}
 			protected function scan_for_issues() {
 				return false; // Healthy: no loopback request in tests.
@@ -2325,61 +2326,83 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	}
 
 	/**
-	 * As root, a created file gets the folder owner and that user's primary
-	 * group when they differ; a symlink is never touched.
+	 * As root, a new file is opened while acting as the folder's owner and
+	 * that user's primary group, then root again (even if the open throws);
+	 * nothing is re-owned by path. An open that fails as that user is not
+	 * retried as root; only when switching isn't possible is it opened as root.
 	 *
 	 * @return void
 	 */
-	public function test_match_folder_owner_uses_the_folder_owner_and_skips_symlinks() {
-		$dir  = dirname( $this->path );
-		$file = $dir . '/created-file';
-		$this->put( $file, '' );
-		// The site user's primary group differs from the file's group here, so
-		// the file must be handed over.
-		$other_gid = filegroup( $file ) + 1;
+	public function test_new_files_are_created_as_the_folders_owner() {
+		$dir = dirname( $this->path );
 		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
-		$updater = new class( $other_gid ) extends Updater {
+		$updater = new class() extends Updater {
 			/**
-			 * Group to report as the folder owner's primary group.
+			 * What happened, in order.
 			 *
-			 * @var int
+			 * @var array
 			 */
-			private $gid;
+			public $log = array();
 
 			/**
-			 * Calls to change_owner().
+			 * Whether switching users works.
 			 *
-			 * @var array[]
+			 * @var bool
 			 */
-			public $changes = array();
-			public function __construct( $gid ) {
-				parent::__construct();
-				$this->gid = $gid;
-			}
+			public $can_switch = true;
 			protected function running_as_root() {
 				return true;
 			}
 			protected function primary_group( $uid, $dir ) {
-				return $this->gid;
+				return 4242;
 			}
-			protected function change_owner( $file, $uid, $gid ) {
-				$this->changes[] = array( $file, $uid, $gid );
+			protected function switch_effective_user( $uid, $gid ) {
+				$this->log[] = array( 'as', $uid, $gid );
+				return $this->can_switch ? 7 : false;
 			}
-			public function match( $file ) {
-				$this->match_folder_owner( $file );
+			protected function restore_effective_user( $egid ) {
+				$this->log[] = array( 'back', $egid );
+			}
+			public function create( $file, $results ) {
+				return $this->open_new_file(
+					$file,
+					function () use ( &$results ) {
+						$this->log[] = 'open';
+						$result      = array_shift( $results );
+						if ( $result instanceof \Exception ) {
+							throw $result;
+						}
+						return $result;
+					}
+				);
 			}
 		};
 		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+		$owner = fileowner( $dir );
 
-		$updater->match( $file );
-		$this->assertSame( array( array( $file, fileowner( $dir ), $other_gid ) ), $updater->changes );
+		$this->assertSame( 'fp', $updater->create( $dir . '/new', array( 'fp' ) ) );
+		$this->assertSame( array( array( 'as', $owner, 4242 ), 'open', array( 'back', 7 ) ), $updater->log );
 
-		// A (dangling) symlink: its target could be any file.
-		$link = $dir . '/created-link';
-		symlink( $dir . '/nowhere', $link );
-		$updater->changes = array();
-		$updater->match( $link );
-		$this->assertSame( array(), $updater->changes );
+		// Failing as the folder's owner (e.g. a link they swapped in): not retried as root.
+		$updater->log = array();
+		$this->assertFalse( $updater->create( $dir . '/new', array( false, 'fp' ) ) );
+		$this->assertSame( array( array( 'as', $owner, 4242 ), 'open', array( 'back', 7 ) ), $updater->log );
+
+		// An open that throws still switches back.
+		$updater->log = array();
+		try {
+			$updater->create( $dir . '/new', array( new \RuntimeException( 'boom' ) ) );
+			$this->fail( 'Expected the exception.' );
+		} catch ( \RuntimeException $e ) {
+			$this->assertSame( 'boom', $e->getMessage() );
+		}
+		$this->assertSame( array( array( 'as', $owner, 4242 ), 'open', array( 'back', 7 ) ), $updater->log );
+
+		// Can't switch (e.g. no posix extension): opened as root.
+		$updater->log        = array();
+		$updater->can_switch = false;
+		$this->assertSame( 'fp', $updater->create( $dir . '/new', array( 'fp' ) ) );
+		$this->assertSame( array( array( 'as', $owner, 4242 ), 'open' ), $updater->log );
 	}
 
 	/**
@@ -2536,9 +2559,6 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			}
 			protected function running_as_root() {
 				return $this->root;
-			}
-			protected function change_owner( $file, $uid, $gid ) {
-				// Not really root: nothing to hand over.
 			}
 			protected function is_complete_tmp_file( $tmp, $data ) {
 				$complete = parent::is_complete_tmp_file( $tmp, $data );
@@ -2845,8 +2865,11 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->put( $this->path, self::GOOD );
 		$this->put( $this->path . '.nfd-pending', hash( 'sha256', self::GOOD ) );
 		$unsynced = $this->step_recording_updater( false, null, false );
-		$unsynced->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+		$this->assertFalse( $unsynced->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( 'Could not sync .htaccess to disk to clear the pending-write note (.htaccess.nfd-pending); not writing. Will retry on the next run.', $unsynced->get_last_error() );
 		$this->assertNotContains( 'delete .htaccess.nfd-pending', $unsynced->steps );
+		$this->assertNotContains( 'write .htaccess', $unsynced->steps );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
 	}
 
 	/**
@@ -2993,9 +3016,6 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			}
 			protected function effective_uid() {
 				return $this->uid;
-			}
-			protected function change_owner( $file, $uid, $gid ) {
-				// Not really root: nothing to hand over.
 			}
 			public function call( $method, ...$args ) {
 				return $this->$method( ...$args );
