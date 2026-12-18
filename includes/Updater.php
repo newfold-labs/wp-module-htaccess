@@ -22,49 +22,7 @@ class Updater {
 	 *
 	 * @var string
 	 */
-	private const READ_ONLY_ERROR = '.htaccess is not writable by this user (read-only, or owned by another user); left as it is.';
-
-	/**
-	 * Reason given when the module lock file is a symlink.
-	 *
-	 * @var string
-	 */
-	private const LOCK_LINK_ERROR = 'The module lock file (.htaccess.nfd-lock) is a symlink; not writing.';
-
-	/**
-	 * Reason given when a missing .htaccess is a dangling symlink.
-	 *
-	 * @var string
-	 */
-	private const DANGLING_LINK_ERROR = '.htaccess is a symlink to a missing file; not creating it.';
-
-	/**
-	 * Reason given when, running as root, .htaccess can't be read by the folder's owner.
-	 *
-	 * @var string
-	 */
-	private const PRIVATE_FILE_ERROR = '.htaccess can\'t be read by the site\'s user (the folder\'s owner), and its backup would be theirs; not writing as root. Run this as the file\'s owner, or make it readable by the site\'s user.';
-
-	/**
-	 * Reason given when, running as root, the backup is not read.
-	 *
-	 * @var string
-	 */
-	private const UNSAFE_BACKUP_ERROR = 'The backup (.htaccess.nfd-backup) is a link, or the site\'s user couldn\'t read it; not using it as root.';
-
-	/**
-	 * Reason given when the backup can't be kept from being more readable than .htaccess.
-	 *
-	 * @var string
-	 */
-	private const BACKUP_MODE_ERROR = 'Could not create the backup (.htaccess.nfd-backup) without it being readable by more users than .htaccess (for example, a default ACL or threaded PHP, in a folder another user owns); not writing. Run this as the folder\'s owner.';
-
-	/**
-	 * Reason given when, running as root, .htaccess is a symlink or a hard link.
-	 *
-	 * @var string
-	 */
-	private const ROOT_LINK_ERROR = '.htaccess is a symlink or a hard link, which is not followed when running as root (or as a user PHP can\'t identify); run this as the site\'s user.';
+	private const READ_ONLY_ERROR = '.htaccess is not writable (read-only?); left as it is.';
 
 	/**
 	 * Marker label used to bracket our managed section.
@@ -81,27 +39,6 @@ class Updater {
 	 * @var float
 	 */
 	protected $lock_timeout = 3.0;
-
-	/**
-	 * Effective user ID found without the posix extension (false until looked up).
-	 *
-	 * @var int|null|false
-	 */
-	private $fallback_uid = false;
-
-	/**
-	 * Whether the last read_file_locked() with $no_link was refused as unsafe.
-	 *
-	 * @var bool
-	 */
-	private $read_refused = false;
-
-	/**
-	 * Owner of a new temporary file (false until looked up).
-	 *
-	 * @var int|null|false
-	 */
-	private $temp_owner = false;
 
 	/**
 	 * Validator reused for whole-file checks.
@@ -214,7 +151,7 @@ class Updater {
 		// Skip the shortcut while a pending-write note exists: the locked path
 		// must decide whether an earlier write finished.
 		$note    = $this->get_pending_note_path( $path );
-		$preview = file_exists( $note ) ? '' : $this->read_file_locked( $path, $deadline, true );
+		$preview = file_exists( $note ) ? '' : $this->read_file_locked( $path, $deadline );
 		// A note can appear while the shared-lock read waits: check again.
 		clearstatcache( true, $note );
 		if ( '' !== $preview && file_exists( $note ) ) {
@@ -266,10 +203,9 @@ class Updater {
 
 		// After an interrupted write the file could be a valid-looking partial
 		// one: don't build on it or back it up until that's resolved.
-		$this->last_error = '';
-		if ( ! $this->last_write_finished( $path, $current_raw, $deadline, $fp ) ) {
+		if ( ! $this->last_write_finished( $path, $current_raw, $deadline ) ) {
 			$this->release_lock( $fp );
-			$this->last_error = '' !== $this->last_error ? $this->last_error : 'An earlier write to .htaccess may not have finished (.htaccess.nfd-pending is present and does not match the file); not writing until the file is checked. If .htaccess is correct, delete .htaccess.nfd-pending; otherwise restore it from .htaccess.nfd-backup.';
+			$this->last_error = 'An earlier write to .htaccess may not have finished (.htaccess.nfd-pending is present and does not match the file); not writing until the file is checked. If .htaccess is correct, delete .htaccess.nfd-pending; otherwise restore it from .htaccess.nfd-backup.';
 			return false;
 		}
 
@@ -285,9 +221,9 @@ class Updater {
 			return true;
 		}
 
-		if ( ! $this->refresh_backup_with( $path, $current_raw, true, $fp ) ) {
+		if ( ! $this->refresh_backup_with( $path, $current_raw, true ) ) {
 			$this->release_lock( $fp );
-			$this->last_error = '' !== $this->last_error ? $this->last_error : 'Could not refresh the backup; .htaccess was not changed.';
+			$this->last_error = 'Could not refresh the backup; .htaccess was not changed.';
 			return false;
 		}
 
@@ -729,9 +665,6 @@ class Updater {
 	 *
 	 * @since 1.0.0
 	 * @since 1.2.0 Only replaces the backup with contents that validate; never with an empty file.
-	 *              Reads .htaccess with read_file_locked() and writes the backup with
-	 *              write_file_atomic_capped(), so read_file() and write_file_atomic()
-	 *              overrides no longer apply.
 	 *
 	 * @param string $path Htaccess file path.
 	 * @return bool True if the backup is up to date (or was kept), false on failure.
@@ -745,27 +678,16 @@ class Updater {
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param string        $path      Htaccess file path.
-	 * @param string|null   $current   Contents already read under the lock. Read from disk when null.
-	 * @param bool          $validated Whether $current already passed is_safe_base().
-	 * @param resource|null $fp        The locked .htaccess handle $current was read from, if any.
+	 * @param string      $path      Htaccess file path.
+	 * @param string|null $current   Contents already read under the lock. Read from disk when null.
+	 * @param bool        $validated Whether $current already passed is_safe_base().
 	 * @return bool True if the backup is up to date (or was kept), false on failure.
-	 *
-	 * The backup is written with write_file_atomic_capped(), never more
-	 * readable than .htaccess, so a write_file_atomic() override doesn't apply.
 	 */
-	protected function refresh_backup_with( $path, $current = null, $validated = false, $fp = null ) {
+	protected function refresh_backup_with( $path, $current = null, $validated = false ) {
 		$backup = $this->get_backup_path( $path );
 
 		if ( null === $current ) {
-			// Not read_file() (a subclass may override it with a plain read): a
-			// full locked read that, as root, won't follow a symlink.
-			$current = $this->read_file_locked( $path, null, true );
-			// Refused as unsafe for root (a link, or private to root): no backup.
-			if ( $this->read_refused ) {
-				$this->last_error = $this->folder_owner_can_read( $path ) ? self::ROOT_LINK_ERROR : self::PRIVATE_FILE_ERROR;
-				return false;
-			}
+			$current = $this->read_file( $path );
 		}
 
 		// An empty file has nothing worth keeping: leave the existing backup
@@ -780,19 +702,8 @@ class Updater {
 			return false;
 		}
 
-		// As root the backup is created as the folder's owner: don't copy a
-		// .htaccess they can't read into it.
-		if ( ! $this->folder_owner_can_read( $path, $fp ) ) {
-			$this->last_error = self::PRIVATE_FILE_ERROR;
-			return false;
-		}
-
-		// Overwrite or create the single backup with the latest contents, never
-		// more readable than .htaccess itself (owner-only if that's unknown).
-		clearstatcache( true, (string) $path );
-		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- an unknown mode falls back to owner-only.
-		$source = null !== $fp ? fstat( $fp ) : @stat( (string) $path );
-		return $this->write_file_atomic_capped( $backup, $current, is_array( $source ) ? (int) $source['mode'] : 0600 );
+		// Overwrite or create the single backup with the latest contents.
+		return $this->write_file_atomic( $backup, $current );
 	}
 
 
@@ -802,8 +713,7 @@ class Updater {
 	 * @since 1.0.0
 	 * @since 1.2.0 Validates the backup and writes it in place under the lock.
 	 *              No longer used by apply_managed_block(), which rolls back to its in-memory
-	 *              pre-write snapshot; kept for subclasses and callers. Reads the backup with
-	 *              read_backup_file(), so a read_file() override no longer applies here.
+	 *              pre-write snapshot; kept for subclasses and callers.
 	 *
 	 * @param string $path Htaccess file path.
 	 * @return bool True on success, false otherwise.
@@ -816,13 +726,11 @@ class Updater {
 			$this->report_refusal();
 			return false;
 		}
-		// Not read_file() (a subclass may override it with a plain read): a
-		// full locked read that, as root, won't follow a symlink.
-		$buf = $this->read_backup_file( $backup );
+		$buf = $this->read_file( $backup );
 
 		// Never restore an empty or invalid backup over the live file.
 		if ( ! $this->is_restorable_backup( $buf ) ) {
-			$this->last_error = '' !== $this->last_error ? $this->last_error : 'Backup is empty or invalid; not restoring.';
+			$this->last_error = 'Backup is empty or invalid; not restoring.';
 			$this->report_refusal();
 			return false;
 		}
@@ -863,15 +771,12 @@ class Updater {
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param string     $path      File path.
-	 * @param float|null $deadline  Optional microtime() by which the lock must be taken.
-	 * @param bool       $no_link   As root, don't read the file through a link, or one the
-	 *                              site's user couldn't read (see is_safe_to_read_as_root()).
+	 * @param string     $path     File path.
+	 * @param float|null $deadline Optional microtime() by which the lock must be taken.
 	 * @return string
 	 */
-	protected function read_file_locked( $path, $deadline = null, $no_link = false ) {
-		$this->read_refused = false;
-		$path               = (string) $path;
+	protected function read_file_locked( $path, $deadline = null ) {
+		$path = (string) $path;
 		if ( '' === $path || ! is_readable( $path ) ) {
 			return '';
 		}
@@ -881,12 +786,6 @@ class Updater {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 		$fp = fopen( $path, 'rb' );
 		if ( false === $fp ) {
-			return '';
-		}
-		$this->read_refused = $no_link && ! $this->is_safe_to_read_as_root( $fp, $path );
-		if ( $this->read_refused ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-			fclose( $fp );
 			return '';
 		}
 		// Without the shared lock (timed out, or locking not supported) the read
@@ -930,11 +829,6 @@ class Updater {
 			$this->last_error = self::READ_ONLY_ERROR;
 			return false;
 		}
-		// One budget for both locks below (e.g. a restore, or the rollback
-		// after a failed health check, which runs after the apply's budget).
-		if ( null === $deadline ) {
-			$deadline = microtime( true ) + (float) $this->lock_timeout;
-		}
 		// Serialize this module's own updates on a lock file nobody renames, so the
 		// backup and pending-write note stay consistent even if another writer
 		// replaces .htaccess (a new inode) between two of our updates.
@@ -947,38 +841,13 @@ class Updater {
 			$this->last_error = '.htaccess does not exist.';
 			return false;
 		}
-		// A missing .htaccess is only created as a plain file here: a dangling
-		// symlink would have us create its target, wherever that is.
-		$existed = file_exists( $path );
-		if ( ! $existed && is_link( $path ) ) {
-			$this->leave_module_lock();
-			$this->last_error = self::DANGLING_LINK_ERROR;
-			return false;
-		}
 		// 'r+' unless creating on purpose: an update never recreates a file that
 		// disappeared meanwhile.
-		$open = static function () use ( $path, $create ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
-			return fopen( $path, $create ? 'c+' : 'r+' );
-		};
-		$fp   = $existed ? $open() : $this->open_new_file( $path, $open );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		$fp = fopen( $path, $create ? 'c+' : 'r+' );
 		if ( false === $fp ) {
 			$this->leave_module_lock();
 			$this->last_error = 'Could not open .htaccess for writing.';
-			return false;
-		}
-		// A file just created must be the path itself. As root, an existing
-		// one must be too, and its only link: through a symlink or a hard link,
-		// root would read another file into the site user's backup and write
-		// the block into it.
-		$bad_link = $existed
-			? $this->might_run_as_root( $path ) && ! $this->opened_its_only_link( $fp, $path )
-			: ! $this->opened_path_itself( $fp, $path );
-		if ( $bad_link ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-			fclose( $fp );
-			$this->leave_module_lock();
-			$this->last_error = $existed ? self::ROOT_LINK_ERROR : self::DANGLING_LINK_ERROR;
 			return false;
 		}
 		// Fail closed: if the lock times out, or the filesystem can't lock at all,
@@ -1019,35 +888,14 @@ class Updater {
 			return true;
 		}
 		$lock_path = rtrim( dirname( (string) $path ), "/\\ \t\n\r\0\x0B" ) . DIRECTORY_SEPARATOR . '.htaccess.nfd-lock';
-		// Never go through a symlink at the lock path: run as root, that could
-		// create a file somewhere else. PHP's fopen() follows
-		// symlinks, so this is checked before opening and again after (a link
-		// swapped in at that moment may get an empty file created, but nothing
-		// is locked or written through it).
+		// A lock file left by another user (e.g. WP-CLI run as root) can't be
+		// opened for writing, but flock() works through a read-only handle.
 		clearstatcache( true, $lock_path );
-		if ( is_link( $lock_path ) ) {
-			$this->last_error = self::LOCK_LINK_ERROR;
-			return false;
-		}
-		$existed = file_exists( $lock_path );
-		// A lock file this user can't write (e.g. created by another user) can
-		// still be locked through a read-only handle.
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
-		$mode = ( $existed && ! is_writable( $lock_path ) ) ? 'r' : 'c';
-		$open = static function () use ( $lock_path, $mode ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
-			return fopen( $lock_path, $mode );
-		};
-		$fp   = $existed ? $open() : $this->open_new_file( $lock_path, $open );
+		$mode = ( file_exists( $lock_path ) && ! $this->process_can_write( $lock_path ) ) ? 'r' : 'c';
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		$fp = fopen( $lock_path, $mode );
 		if ( false === $fp ) {
 			$this->last_error = 'Could not open the module lock file (.htaccess.nfd-lock); not writing.';
-			return false;
-		}
-		// A symlink swapped in since the check above is refused too.
-		if ( ! $this->opened_path_itself( $fp, $lock_path ) ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-			fclose( $fp );
-			$this->last_error = self::LOCK_LINK_ERROR;
 			return false;
 		}
 		$locked = $this->acquire_lock( $fp, LOCK_EX, $deadline );
@@ -1205,16 +1053,16 @@ class Updater {
 
 		// An unresolved note from an earlier interrupted write must survive this
 		// write unless this write resolves it (the file ends up as $data).
-		$prior_note = $this->read_pending_note( $note );
+		clearstatcache( true, $note );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- 64-byte local file next to .htaccess.
+		$prior_note = file_exists( $note ) ? file_get_contents( $note ) : null;
 		if ( false === $prior_note ) {
 			$this->last_error = 'An earlier pending-write note exists but cannot be read; not writing.';
 			return false;
 		}
 
-		if ( ! $this->record_pending_note( $note, hash( 'sha256', (string) $data ) ) ) {
-			// .htaccess wasn't touched, so a note that did land (e.g. only the
-			// folder sync failed) must not be left claiming it was.
-			$this->put_note_back( $note, $prior_note );
+		if ( ! $this->write_file_atomic( $note, hash( 'sha256', (string) $data ) ) ) {
+			$this->last_error = 'Could not record the pending write; .htaccess was not changed.';
 			return false;
 		}
 
@@ -1240,17 +1088,14 @@ class Updater {
 			}
 		}
 		if ( is_string( $now ) && (string) $data === $now ) {
-			// The note goes only once the new contents are on disk. If they
-			// can't be synced the note stays, and the next run clears it after
-			// checking the file against it (last_write_finished()).
-			if ( false !== $this->sync_handle( $fp ) ) {
-				$this->delete_quietly( $note );
-			}
+			$this->delete_quietly( $note );
 		} elseif ( is_string( $now ) && (string) $previous === $now ) {
 			// Back to the pre-write file: restore the earlier note if there was
 			// one (that file may itself be an interrupted write), else clear it.
-			if ( null !== $prior_note || false !== $this->sync_handle( $fp ) ) {
-				$this->put_note_back( $note, $prior_note );
+			if ( null !== $prior_note ) {
+				$this->write_file_atomic( $note, $prior_note );
+			} else {
+				$this->delete_quietly( $note );
 			}
 		}
 
@@ -1269,19 +1114,17 @@ class Updater {
 	 * True (and the note is cleared) when there is no pending-write note, the
 	 * file holds exactly what the note says was being written, or the file was
 	 * put back to the backup's contents. False means the last write may have
-	 * been interrupted, or the file couldn't be synced to disk before clearing
-	 * the note (last_error says so): the module then neither builds on the
-	 * file nor backs it up, and the note stays until the file is resolved.
+	 * been interrupted: the module then neither builds on the file nor backs it
+	 * up, and the note stays until the file is resolved.
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param string        $path     File path.
-	 * @param string        $current  Contents read under the lock.
-	 * @param float|null    $deadline Optional microtime() by which the backup's lock must be taken (the caller's lock budget).
-	 * @param resource|null $fp       The locked .htaccess handle, synced to disk before the note is cleared.
+	 * @param string     $path     File path.
+	 * @param string     $current  Contents read under the lock.
+	 * @param float|null $deadline Optional microtime() by which the backup's lock must be taken (the caller's lock budget).
 	 * @return bool
 	 */
-	protected function last_write_finished( $path, $current, $deadline = null, $fp = null ) {
+	protected function last_write_finished( $path, $current, $deadline = null ) {
 		$note = $this->get_pending_note_path( $path );
 		clearstatcache( true, $note );
 		if ( ! file_exists( $note ) ) {
@@ -1289,7 +1132,8 @@ class Updater {
 		}
 		// A note we can't read (e.g. written by another system user) is treated
 		// as an unfinished write: fail closed rather than ignore it.
-		$expected = $this->read_pending_note( $note );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- 64-byte local file next to .htaccess.
+		$expected = is_readable( $note ) ? file_get_contents( $note ) : false;
 		if ( ! is_string( $expected ) || '' === trim( $expected ) ) {
 			return false;
 		}
@@ -1299,92 +1143,13 @@ class Updater {
 			// backup is never empty, so an empty read means it couldn't be read.
 			// The backup is read within the caller's lock budget, since .htaccess
 			// is locked while this runs.
-			$backup   = $this->read_file_locked( $this->get_backup_path( $path ), $deadline, true );
+			$backup   = $this->read_file_locked( $this->get_backup_path( $path ), $deadline );
 			$finished = '' !== $backup && $backup === (string) $current;
 		}
-		if ( ! $finished ) {
-			return false;
-		}
-		// The file is in a known state, but that may so far be only in memory
-		// (e.g. the process was killed before syncing it): sync it first, and
-		// don't build on it until that works.
-		if ( null !== $fp && false === $this->sync_handle( $fp ) ) {
-			$this->last_error = 'Could not sync .htaccess to disk to clear the pending-write note (.htaccess.nfd-pending); not writing. Will retry on the next run.';
-			return false;
-		}
-		$this->delete_quietly( $note );
-		return true;
-	}
-
-	/**
-	 * Write a pending-write note and make sure it is on disk (file and folder,
-	 * where PHP can sync them) before .htaccess is written.
-	 *
-	 * The folder sync also covers the backup, refreshed just before in the
-	 * same folder.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string $note Note path.
-	 * @param string $text Note contents.
-	 * @return bool False (with last_error set) if it isn't known to be on disk.
-	 */
-	protected function record_pending_note( $note, $text ) {
-		if ( ! $this->write_file_atomic( $note, $text ) ) {
-			$this->last_error = 'Could not record the pending write; .htaccess was not changed.';
-			return false;
-		}
-		if ( false === $this->sync_folder( dirname( $note ) ) ) {
-			$this->last_error = 'Could not sync the pending-write note\'s folder to disk (the folder can\'t be opened for reading, or the filesystem doesn\'t support it); .htaccess was not changed.';
-			return false;
-		}
-		return true;
-	}
-
-	/**
-	 * Put a pending-write note back as it was before this write: the earlier
-	 * note's contents, or no note.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string      $note       Note path.
-	 * @param string|null $prior_note Earlier contents, or null if there was none.
-	 * @return void
-	 */
-	protected function put_note_back( $note, $prior_note ) {
-		if ( null === $prior_note ) {
+		if ( $finished ) {
 			$this->delete_quietly( $note );
-		} elseif ( $this->read_pending_note( $note ) !== $prior_note ) {
-			$this->write_file_atomic( $note, $prior_note );
 		}
-	}
-
-	/**
-	 * Read a pending-write note.
-	 *
-	 * As root, a note that is a symlink is not read: the site's user owns the
-	 * folder and could point it at a file they can't read, whose contents a
-	 * put-back would then copy into a new note they own.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string $note Note path.
-	 * @return string|false|null Its contents; false if it exists but can't be read; null if there is none.
-	 */
-	protected function read_pending_note( $note ) {
-		clearstatcache( true, $note );
-		if ( ! file_exists( $note ) ) {
-			return null;
-		}
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
-		$fp = is_readable( $note ) ? fopen( $note, 'rb' ) : false;
-		if ( false === $fp ) {
-			return false;
-		}
-		$text = $this->is_safe_to_read_as_root( $fp, $note ) ? stream_get_contents( $fp ) : false;
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-		fclose( $fp );
-		return $text;
+		return $finished;
 	}
 
 	/**
@@ -1550,22 +1315,35 @@ class Updater {
 		$path = (string) $path;
 		clearstatcache( true, $path );
 		if ( file_exists( $path ) ) {
-			return $this->has_write_bits( $path ) && $this->process_can_write( $path );
+			$perms = fileperms( $path );
+			return false !== $perms && 0 !== ( $perms & 0222 ) && $this->process_can_write( $path );
 		}
 		return $this->process_can_write( dirname( $path ) );
 	}
 
 	/**
-	 * Whether a file's mode has any write bit (none means made read-only on purpose).
+	 * Whether write_file_atomic() may replace $path.
+	 *
+	 * The backup and the pending-write note are replaced by rename(), which
+	 * needs a writable folder, not a writable file: one left by another user
+	 * (e.g. WP-CLI run as root) is still replaced, as in 1.1.0. Only one with
+	 * no write bits at all, made read-only on purpose, is kept.
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param string $path Existing file.
+	 * @param string $path Target file.
 	 * @return bool
 	 */
-	protected function has_write_bits( $path ) {
-		$perms = fileperms( $path );
-		return false !== $perms && 0 !== ( $perms & 0222 );
+	protected function can_replace_by_rename( $path ) {
+		$path = (string) $path;
+		clearstatcache( true, $path );
+		if ( file_exists( $path ) ) {
+			$perms = fileperms( $path );
+			if ( false === $perms || 0 === ( $perms & 0222 ) ) {
+				return false;
+			}
+		}
+		return $this->process_can_write( dirname( $path ) );
 	}
 
 	/**
@@ -1579,362 +1357,6 @@ class Updater {
 	protected function process_can_write( $path ) {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
 		return is_writable( $path );
-	}
-
-	/**
-	 * Create a file through $open, owned from the start by its folder's owner
-	 * when running as root (e.g. WP-CLI with --allow-root, or cron in a container).
-	 *
-	 * Otherwise the lock file, backup, pending-write note or a recreated
-	 * .htaccess would belong to root, and later updates by the site's own user
-	 * (web requests) couldn't open or replace them. The file is created while
-	 * acting as that user (effective user and group), not handed over with
-	 * chown() afterwards: that goes by path, and the site's user (who owns the
-	 * folder) could swap in a link to another file in between. Opened as that
-	 * user, a link they swapped in only reaches what they could open anyway,
-	 * so an open that fails as the user is not retried as root. If acting as
-	 * the user isn't possible (no posix extension), the file is created as
-	 * root and left root-owned; nothing is re-owned.
-	 * Files that already exist are never passed here, so an owner's choice is kept.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string   $file File to create.
-	 * @param callable $open fn(): resource|false that opens (creates) it.
-	 * @return resource|false
-	 */
-	protected function open_new_file( $file, $open ) {
-		// Switching user is process-wide: not done while other requests share
-		// the process (threaded PHP); the file is then created as root.
-		$owner = $this->running_as_root() && $this->has_process_to_itself() ? $this->folder_owner( $file ) : null;
-		if ( null !== $owner ) {
-			$egid = $this->switch_effective_user( $owner[0], $owner[1] );
-			if ( false !== $egid ) {
-				try {
-					return call_user_func( $open );
-				} finally {
-					$this->restore_effective_user( $egid );
-				}
-			}
-		}
-		return call_user_func( $open );
-	}
-
-	/**
-	 * As root, whether the folder's owner (the site's user) could read a file
-	 * themselves. Root must not copy a file they can't read into one they own
-	 * (the backup, made as them; or .htaccess, from a restored backup or a
-	 * put-back note). Always true when not running as root.
-	 *
-	 * Unix checks the owner's bits for the owner, the group's for members of
-	 * the file's group, and the others' for anyone else. The folder owner's
-	 * secondary groups aren't known here, so for a file outside their primary
-	 * group both the group and others' bits must allow reading (fail closed).
-	 * ACLs aren't considered.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string        $path File path.
-	 * @param resource|null $fp   Its open handle, if any (checked rather than the path).
-	 * @return bool
-	 */
-	protected function folder_owner_can_read( $path, $fp = null ) {
-		if ( ! $this->running_as_root() ) {
-			return true;
-		}
-		$owner = $this->folder_owner( $path );
-		clearstatcache( true, (string) $path );
-		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a missing file is handled below.
-		$stat = null !== $fp ? fstat( $fp ) : @stat( (string) $path );
-		if ( null === $owner || ! is_array( $stat ) ) {
-			// A root-owned folder: the backup stays root's too.
-			return null === $owner;
-		}
-		$mode = (int) $stat['mode'];
-		if ( (int) $stat['uid'] === $owner[0] ) {
-			return 0 !== ( $mode & 0400 );
-		}
-		if ( (int) $stat['gid'] === $owner[1] ) {
-			return 0 !== ( $mode & 0040 );
-		}
-		return 0044 === ( $mode & 0044 );
-	}
-
-	/**
-	 * The user and group a file created in $file's folder should get: the
-	 * folder's owner and that user's primary group. Null for a root-owned
-	 * folder (nothing to hand over) or when they can't be read.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string $file File in the folder.
-	 * @return int[]|null array( uid, gid ).
-	 */
-	protected function folder_owner( $file ) {
-		$dir = dirname( (string) $file );
-		clearstatcache( true, $dir );
-		$uid = fileowner( $dir );
-		if ( false === $uid || 0 === $uid ) {
-			return null;
-		}
-		$gid = $this->primary_group( $uid, $dir );
-		return false === $gid ? null : array( (int) $uid, (int) $gid );
-	}
-
-	/**
-	 * Act as another user (effective user and group) until
-	 * restore_effective_user(). Root only.
-	 *
-	 * Root's supplementary groups stay in effect meanwhile; the only thing
-	 * done as the user is opening a new file, after the symlink checks.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param int $uid User ID.
-	 * @param int $gid Group ID.
-	 * @return int|false The previous effective group ID, or false if it didn't switch.
-	 */
-	protected function switch_effective_user( $uid, $gid ) {
-		if ( ! function_exists( 'posix_seteuid' ) || ! function_exists( 'posix_setegid' ) || ! function_exists( 'posix_getegid' ) ) {
-			return false;
-		}
-		$egid = posix_getegid();
-		// The group first: once the user is no longer root it can't be changed.
-		if ( ! posix_setegid( (int) $gid ) ) {
-			return false;
-		}
-		if ( ! posix_seteuid( (int) $uid ) ) {
-			posix_setegid( $egid );
-			return false;
-		}
-		return $egid;
-	}
-
-	/**
-	 * Act as root again after switch_effective_user().
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param int $egid Effective group ID to go back to.
-	 * @return void
-	 */
-	protected function restore_effective_user( $egid ) {
-		posix_seteuid( 0 );
-		posix_setegid( (int) $egid );
-	}
-
-	/**
-	 * The primary group of a user (the group their own files get), or the
-	 * folder's group when it can't be looked up. On cPanel the site folder's
-	 * group is often the web server's (public_html is user:nobody), so the
-	 * folder's group (even a setgid one) is deliberately not used first.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param int    $uid User ID.
-	 * @param string $dir Folder to fall back to.
-	 * @return int|false
-	 */
-	protected function primary_group( $uid, $dir ) {
-		if ( function_exists( 'posix_getpwuid' ) ) {
-			$user = posix_getpwuid( (int) $uid );
-			if ( is_array( $user ) && isset( $user['gid'] ) ) {
-				return (int) $user['gid'];
-			}
-		}
-		return filegroup( $dir );
-	}
-
-	/**
-	 * Whether an open handle is the file at $path itself, not a symlink's target.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param resource $fp   Open handle.
-	 * @param string   $path Path it was opened by.
-	 * @return bool
-	 */
-	protected function opened_path_itself( $fp, $path ) {
-		$open = fstat( $fp );
-		clearstatcache( true, (string) $path );
-		$here = lstat( (string) $path );
-		if ( ! is_array( $open ) || ! is_array( $here ) ) {
-			return false;
-		}
-		return $open['dev'] === $here['dev'] && $open['ino'] === $here['ino'];
-	}
-
-	/**
-	 * Whether a file in the site's folder may be read when running as root
-	 * (always, otherwise).
-	 *
-	 * The site's user owns the folder, so a link they plant (symlink or hard
-	 * link) could point at any file, and root would then copy it into a file
-	 * they own (a restored .htaccess, a backup or a note). So, as root (or
-	 * as a user PHP can't identify), only the path's own single-link file is
-	 * read, and only if the site's user could read it themselves.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param resource $fp   Open handle.
-	 * @param string   $path Path it was opened by.
-	 * @return bool
-	 */
-	protected function is_safe_to_read_as_root( $fp, $path ) {
-		if ( $this->might_run_as_root( $path ) && ! $this->opened_its_only_link( $fp, $path ) ) {
-			return false;
-		}
-		return $this->folder_owner_can_read( $path, $fp );
-	}
-
-	/**
-	 * Whether an open handle is the file at $path itself and that file has no
-	 * other hard link (one the site's user could have made to another file).
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param resource $fp   Open handle.
-	 * @param string   $path Path it was opened by.
-	 * @return bool
-	 */
-	protected function opened_its_only_link( $fp, $path ) {
-		$open = fstat( $fp );
-		return is_array( $open ) && 1 === (int) $open['nlink'] && $this->opened_path_itself( $fp, $path );
-	}
-
-	/**
-	 * Whether write_file_atomic() may replace $path.
-	 *
-	 * The backup and the pending-write note are this module's own files,
-	 * replaced by rename(), which needs the folder to be writable, not the
-	 * file: one left by another user (e.g. root via WP-CLI on an older version)
-	 * is still replaced. Only one with no write bits, made read-only on
-	 * purpose, is kept.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string $path Target file.
-	 * @return bool
-	 */
-	protected function can_replace_by_rename( $path ) {
-		clearstatcache( true, $path );
-		if ( file_exists( $path ) && ! $this->has_write_bits( $path ) ) {
-			return false;
-		}
-		return $this->process_can_write( dirname( $path ) );
-	}
-
-	/**
-	 * Whether this process is known to run as root.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @return bool
-	 */
-	protected function running_as_root() {
-		return 0 === $this->effective_uid();
-	}
-
-	/**
-	 * Whether this process may run as root, for links in $path's folder: it
-	 * does, or its user can't be told (see effective_uid()). Links there are
-	 * then treated as untrusted, the same as for root.
-	 *
-	 * An unknown user that creates files owned by the folder's (non-root)
-	 * owner is that owner: root's files are never remapped to the site's
-	 * user (root squashing gives them to "nobody").
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string $path A file in the folder.
-	 * @return bool
-	 */
-	protected function might_run_as_root( $path ) {
-		if ( $this->running_as_root() ) {
-			return true;
-		}
-		if ( null !== $this->effective_uid() || '\\' === DIRECTORY_SEPARATOR ) {
-			return false;
-		}
-		$creates_as = $this->temp_file_owner();
-		$dir        = dirname( (string) $path );
-		clearstatcache( true, $dir );
-		return null === $creates_as || 0 === $creates_as || fileowner( $dir ) !== $creates_as;
-	}
-
-	/**
-	 * Owner of a new temporary file (who this process creates files as), or null.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @return int|null
-	 */
-	protected function temp_file_owner() {
-		if ( false === $this->temp_owner ) {
-			$this->temp_owner = null;
-			// Silenced: open_basedir may refuse the temporary folder.
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-			$fp = @tmpfile();
-			if ( false !== $fp ) {
-				$stat = fstat( $fp );
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-				fclose( $fp );
-				$this->temp_owner = is_array( $stat ) ? (int) $stat['uid'] : null;
-			}
-		}
-		return $this->temp_owner;
-	}
-
-	/**
-	 * The effective user ID of this process, or null if it can't be told.
-	 *
-	 * Uses the posix extension (hosts may disable it), else /proc/self/status
-	 * on Linux. Nothing else is taken as proof (a temporary file's owner can
-	 * be remapped, e.g. root squashed on NFS): unknown is null, which
-	 * might_run_as_root() treats as root unless new files go to the site
-	 * folder's own (non-root) owner. Windows has no root.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @return int|null
-	 */
-	protected function effective_uid() {
-		if ( function_exists( 'posix_geteuid' ) ) {
-			return posix_geteuid();
-		}
-		if ( '\\' === DIRECTORY_SEPARATOR ) {
-			return null;
-		}
-		if ( false === $this->fallback_uid ) {
-			$this->fallback_uid = $this->effective_uid_without_posix();
-		}
-		return $this->fallback_uid;
-	}
-
-	/**
-	 * The effective user ID found without the posix extension, or null.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @return int|null
-	 */
-	protected function effective_uid_without_posix() {
-		// Silenced: open_basedir or a missing /proc must not raise a warning.
-		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- small local status file.
-		$status = @file_get_contents( '/proc/self/status' );
-		return is_string( $status ) ? $this->effective_uid_from_status( $status ) : null;
-	}
-
-	/**
-	 * The effective user ID in a /proc/<pid>/status text ("Uid: real effective saved fs").
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string $status Status text.
-	 * @return int|null
-	 */
-	protected function effective_uid_from_status( $status ) {
-		return preg_match( '/^Uid:\s+\d+\s+(\d+)/m', (string) $status, $m ) ? (int) $m[1] : null;
 	}
 
 	/**
@@ -2008,26 +1430,6 @@ class Updater {
 	}
 
 	/**
-	 * Read the backup in full under a shared lock, or '' if it can't be read
-	 * completely. As root it isn't read if it's a link or the site's user
-	 * couldn't read it (see is_safe_to_read_as_root()); get_last_error() then
-	 * says so.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string $backup Backup path.
-	 * @return string
-	 */
-	public function read_backup_file( $backup ) {
-		$this->last_error = '';
-		$text             = $this->read_file_locked( $backup, null, true );
-		if ( $this->read_refused ) {
-			$this->last_error = self::UNSAFE_BACKUP_ERROR;
-		}
-		return $text;
-	}
-
-	/**
 	 * Whether text read from $path is safe to build on (or to back up).
 	 *
 	 * Rejects reads that came back empty although the file on disk is not,
@@ -2054,86 +1456,30 @@ class Updater {
 	 * Write file contents atomically where possible.
 	 *
 	 * @since 1.0.0
-	 * @since 1.2.0 Refuses a target made read-only, or a folder it can't write in.
+	 * @since 1.2.0 Keeps a target with no write bits (made read-only on purpose),
+	 *              and needs a folder it can write in.
 	 *
 	 * @param string $path Destination path.
 	 * @param string $data Contents to write.
 	 * @return bool True on success.
 	 */
 	protected function write_file_atomic( $path, $data ) {
-		return $this->write_file_atomic_capped( $path, $data, null );
-	}
-
-	/**
-	 * Write file contents atomically, never more readable than $max_mode allows.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string   $path     Destination path.
-	 * @param string   $data     Contents to write.
-	 * @param int|null $max_mode Mode whose group and others' bits the file may not exceed
-	 *                           (its owner can always read and write it), or null for no cap.
-	 * @return bool True on success.
-	 */
-	protected function write_file_atomic_capped( $path, $data, $max_mode ) {
 		$path = (string) $path;
+		$tmp  = $path . '.tmp-' . uniqid( 'nfd', true );
+
 		if ( ! $this->can_replace_by_rename( $path ) ) {
 			return false;
 		}
 
-		// An unguessable name, so no one can plant a symlink there in advance.
-		try {
-			$tmp = $path . '.tmp-' . bin2hex( random_bytes( 8 ) );
-		} catch ( \Exception $e ) {
-			return false;
-		}
-
-		// Capture existing mode to preserve permissions (not a symlink's target's).
+		// Capture existing mode to preserve permissions.
 		$mode = null;
-		if ( file_exists( $path ) && ! is_link( $path ) ) {
+		if ( file_exists( $path ) ) {
 			$mode = fileperms( $path );
-			// As root, one left root-owned (e.g. no posix extension, umask 077)
-			// is made readable by the site's user, so restores can use it (see
-			// is_safe_to_read_as_root()), unless a cap below forbids that.
-			if ( $this->running_as_root() && 0 === $this->owner_of( $path ) ) {
-				$mode |= 0044;
-			}
-		}
-		// The cap wins over both (e.g. a backup never more readable than its source).
-		if ( null !== $max_mode ) {
-			$mode = ( ( null === $mode ? 0644 : $mode & 0777 ) & ( (int) $max_mode & 0066 ) ) | 0600;
 		}
 
 		// Write tmp file (binary, no truncation surprises).
-		$fp = $this->create_tmp_file( $tmp, $mode );
+		$fp = fopen( $tmp, 'wb' );
 		if ( false === $fp ) {
-			return false;
-		}
-		// PHP's fopen() follows a dangling symlink even in 'x' mode: write
-		// nothing unless the handle is the new file itself.
-		if ( ! $this->opened_path_itself( $fp, $tmp ) ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-			fclose( $fp );
-			$this->delete_quietly( $tmp );
-			return false;
-		}
-		// Set the mode before anything is written, so the contents are never
-		// more readable than intended. As root it was set when the file was
-		// created (see create_tmp_file()). chmod() goes by path and follows
-		// symlinks, so it is safe only in a folder no one else can swap the
-		// tmp file in: one this user owns.
-		if ( null !== $mode && ! $this->running_as_root() && $this->owns_folder_of( $fp, $tmp ) ) {
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-			chmod( $tmp, $mode & 0777 );
-		}
-		// Fail closed if the file is readable beyond the cap anyway (a default
-		// ACL, which overrides the umask; or threaded PHP, where the umask isn't
-		// changed), in a folder another user owns, where chmod() isn't safe.
-		if ( null !== $max_mode && ! $this->is_readable_within( $fp, $max_mode ) ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-			fclose( $fp );
-			$this->delete_quietly( $tmp );
-			$this->last_error = self::BACKUP_MODE_ERROR;
 			return false;
 		}
 		$bytes = fwrite( $fp, (string) $data );
@@ -2145,13 +1491,21 @@ class Updater {
 		}
 		// Every step must succeed, and the tmp file must hold all of $data,
 		// before it may replace the target.
-		// Synced to disk where PHP can (8.1+): a sync that fails counts as a
-		// failed write, so nothing relies on a file that may not be on disk.
-		$flushed = fflush( $fp ) && false !== $this->sync_handle( $fp );
-		$closed  = fclose( $fp );
+		$flushed = fflush( $fp );
+		// Try to fsync for extra safety (ignored if not supported).
+		if ( $flushed && function_exists( 'fsync' ) ) {
+			fsync( $fp );
+		}
+		$closed = fclose( $fp );
 		if ( ! $flushed || ! $closed || ! $this->is_complete_tmp_file( $tmp, (string) $data ) ) {
 			$this->delete_quietly( $tmp );
 			return false;
+		}
+
+		// Apply old mode to tmp (best effort).
+		if ( null !== $mode ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			chmod( $tmp, $mode & 0777 );
 		}
 
 		// Atomic replace (the tmp file sits in the same directory, and PHP's
@@ -2168,85 +1522,6 @@ class Updater {
 
 
 	/**
-	 * Create write_file_atomic()'s tmp file, failing if anything is already there.
-	 *
-	 * The tmp file is created with its final permissions already set (the
-	 * given mode; as root, 0644 for a new file) through the umask, so its
-	 * contents are never more readable than intended, even for a moment.
-	 * chmod() afterwards isn't enough: it goes by path and follows symlinks,
-	 * so in a folder another user owns they could swap the tmp file for a
-	 * symlink and have this process change the permissions of its own files
-	 * (any file, as root). The umask is process-wide, so it is changed only
-	 * where no other request shares the process (see has_process_to_itself()),
-	 * and put back straight after.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string   $tmp  Tmp file path.
-	 * @param int|null $mode fileperms() of the file being replaced, or null for a new file.
-	 * @return resource|false
-	 */
-	protected function create_tmp_file( $tmp, $mode ) {
-		$open = static function () use ( $tmp ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
-			return fopen( $tmp, 'xb' );
-		};
-		// As root, a new file with no mode given (the pending note; a backup
-		// always gets one, capped by .htaccess) is 0644 whatever root's umask
-		// is: if it ends up root-owned (no posix extension), the site's user
-		// must still be able to read it (see is_safe_to_read_as_root()).
-		if ( null === $mode && $this->running_as_root() ) {
-			$mode = 0644;
-		}
-		if ( null === $mode || ! $this->has_process_to_itself() ) {
-			return $this->open_new_file( $tmp, $open );
-		}
-		// Read and write bits only: neither file is ever executed.
-		$previous = umask( 0777 & ~( $mode & 0666 ) );
-		try {
-			return $this->open_new_file( $tmp, $open );
-		} finally {
-			umask( $previous );
-		}
-	}
-
-	/**
-	 * Whether this request has the PHP process to itself, so it may briefly
-	 * change process-wide state (the umask; as root, the effective user).
-	 *
-	 * True in WP-CLI and in PHP builds that serve one request per process
-	 * (PHP-FPM, CGI, prefork mod_php). False in a threaded (ZTS) web server,
-	 * where the change would also apply to other requests' threads.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @return bool
-	 */
-	protected function has_process_to_itself() {
-		return 'cli' === PHP_SAPI || ! ( defined( 'PHP_ZTS' ) && PHP_ZTS );
-	}
-
-	/**
-	 * Whether an open file is readable by no more users than $max_mode allows
-	 * (its group and others' read bits).
-	 *
-	 * Always true on Windows, where file modes only reflect the read-only flag.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param resource $fp       Open handle.
-	 * @param int      $max_mode Mode whose group and others' read bits the file may not exceed.
-	 * @return bool
-	 */
-	protected function is_readable_within( $fp, $max_mode ) {
-		if ( '\\' === DIRECTORY_SEPARATOR ) {
-			return true;
-		}
-		$stat = fstat( $fp );
-		return is_array( $stat ) && 0 === ( $stat['mode'] & 0044 & ~( (int) $max_mode & 0044 ) );
-	}
-
-	/**
 	 * Whether a freshly written tmp file holds exactly $data's length.
 	 *
 	 * @since 1.2.0
@@ -2258,73 +1533,6 @@ class Updater {
 	protected function is_complete_tmp_file( $tmp, $data ) {
 		clearstatcache( true, $tmp );
 		return file_exists( $tmp ) && strlen( (string) $data ) === filesize( $tmp );
-	}
-
-	/**
-	 * Whether the user that owns a newly created file also owns its folder.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param resource $fp   Handle of a file this process just created.
-	 * @param string   $file Its path.
-	 * @return bool
-	 */
-	protected function owns_folder_of( $fp, $file ) {
-		$stat = fstat( $fp );
-		return is_array( $stat ) && fileowner( dirname( (string) $file ) ) === $stat['uid'];
-	}
-
-	/**
-	 * A file's owner (user ID), or false.
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string $path File path.
-	 * @return int|false
-	 */
-	protected function owner_of( $path ) {
-		return fileowner( (string) $path );
-	}
-
-	/**
-	 * Flush an open file to disk (fsync(), PHP 8.1+).
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param resource $fp Open handle.
-	 * @return bool|null Whether it synced; null when PHP can't (before 8.1).
-	 */
-	protected function sync_handle( $fp ) {
-		if ( ! function_exists( 'fsync' ) ) {
-			return null;
-		}
-		return fsync( $fp );
-	}
-
-	/**
-	 * Flush a folder's entries (a rename into it) to disk, where PHP and the
-	 * platform allow it (PHP 8.1+, not Windows).
-	 *
-	 * @since 1.2.0
-	 *
-	 * @param string $dir Folder.
-	 * @return bool|null Whether it synced; null when PHP (before 8.1) or the platform (Windows) can't.
-	 */
-	protected function sync_folder( $dir ) {
-		if ( ! function_exists( 'fsync' ) || '\\' === DIRECTORY_SEPARATOR ) {
-			return null;
-		}
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- a folder handle, only to fsync it.
-		$dh = @fopen( (string) $dir, 'r' );
-		if ( false === $dh ) {
-			// PHP can open a folder here, so this is a failure, not "unsupported".
-			return false;
-		}
-		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a failure is reported to the caller.
-		$synced = @fsync( $dh );
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-		fclose( $dh );
-		return $synced;
 	}
 
 	/**
