@@ -264,7 +264,6 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	 * @return void
 	 */
 	public function test_apply_leaves_a_read_only_file_alone() {
-		$this->skip_if_root();
 		chmod( $this->path, 0444 );
 
 		$this->assertFalse( $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
@@ -713,7 +712,6 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	 * @return void
 	 */
 	public function test_daily_restore_leaves_a_read_only_file_alone() {
-		$this->skip_if_root();
 		$broken = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\n";
 		$this->put( $this->path, $broken );
 		$this->put( $this->backup_path(), self::GOOD );
@@ -1690,4 +1688,50 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
 		$this->assertFileDoesNotExist( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
 	}
+
+	/**
+	 * A file with no write bits is left alone even by a process that may write
+	 * it anyway (root: WP-CLI --allow-root, container cron), by apply and restore.
+	 *
+	 * @return void
+	 */
+	public function test_a_read_only_file_is_left_alone_even_as_root() {
+		$broken = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\n";
+		$this->put( $this->backup_path(), self::GOOD );
+
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$as_root = new class( $this->path ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function process_can_write( $path ) {
+				return true; // Root may write anything, read-only or not.
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		chmod( $this->path, 0444 );
+		$this->assertFalse( $as_root->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( '.htaccess is not writable (read-only?); left as it is.', $as_root->get_last_error() );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+
+		chmod( $this->path, 0644 );
+		$this->put( $this->path, $broken );
+		chmod( $this->path, 0444 );
+		$result = $this->scanner( null, 500, $as_root )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1', true );
+		$this->assertFalse( $result['restored'] );
+		$this->assertContains( '.htaccess is read-only; not restoring.', $result['full_file_issues'] );
+		$this->assertSame( $broken, $this->get( $this->path ) );
+	}
+
 }

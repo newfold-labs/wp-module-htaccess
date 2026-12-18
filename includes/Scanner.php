@@ -413,10 +413,8 @@ class Scanner {
 			return $result;
 		}
 
-		// Respect a read-only .htaccess set by the site owner.
-		clearstatcache( true, $path );
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
-		if ( file_exists( $path ) && ! is_writable( $path ) ) {
+		// Respect a read-only .htaccess set by the site owner (same rule as the Updater's writes).
+		if ( ! $this->updater->is_path_writable( $path ) ) {
 			$result['full_file_issues'][] = '.htaccess is read-only; not restoring.';
 			return $result;
 		}

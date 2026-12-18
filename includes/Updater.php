@@ -1216,24 +1216,38 @@ class Updater {
 	/**
 	 * Whether the destination may be written.
 	 *
-	 * A missing file counts as writable when its directory is; an existing file
-	 * must itself be writable, so a read-only (e.g. 0444) .htaccess is left alone
-	 * instead of being replaced via rename().
+	 * A missing file counts as writable when its directory is. An existing file
+	 * must be writable by this process and have a write bit set: a file with
+	 * none (e.g. chmod 444) was made read-only on purpose and is left alone,
+	 * even when running as root (e.g. WP-CLI --allow-root, container cron), where
+	 * is_writable() alone says yes.
 	 *
 	 * @since 1.2.0
 	 *
 	 * @param string $path File path.
 	 * @return bool
 	 */
-	protected function is_path_writable( $path ) {
+	public function is_path_writable( $path ) {
 		$path = (string) $path;
 		clearstatcache( true, $path );
 		if ( file_exists( $path ) ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
-			return is_writable( $path );
+			$perms = fileperms( $path );
+			return false !== $perms && 0 !== ( $perms & 0222 ) && $this->process_can_write( $path );
 		}
+		return $this->process_can_write( dirname( $path ) );
+	}
+
+	/**
+	 * Whether this process may write a path (is_writable()).
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $path File or directory path.
+	 * @return bool
+	 */
+	protected function process_can_write( $path ) {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
-		return is_writable( dirname( $path ) );
+		return is_writable( $path );
 	}
 
 	/**
