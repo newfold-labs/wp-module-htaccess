@@ -39,11 +39,25 @@ class Updater {
 	private const DANGLING_LINK_ERROR = '.htaccess is a symlink to a missing file; not creating it.';
 
 	/**
-	 * Reason given when, running as root, .htaccess is a symlink.
+	 * Reason given when, running as root, .htaccess can't be read by the folder's owner.
 	 *
 	 * @var string
 	 */
-	private const ROOT_LINK_ERROR = '.htaccess is a symlink, which is not followed when running as root (or as a user PHP can\'t identify); run this as the site\'s user.';
+	private const PRIVATE_FILE_ERROR = '.htaccess can\'t be read by the site\'s user (the folder\'s owner), and its backup would be theirs; not writing as root. Run this as the file\'s owner, or make it readable by the site\'s user.';
+
+	/**
+	 * Reason given when, running as root, the backup is not read.
+	 *
+	 * @var string
+	 */
+	private const UNSAFE_BACKUP_ERROR = 'The backup (.htaccess.nfd-backup) is a link, or the site\'s user couldn\'t read it; not using it as root.';
+
+	/**
+	 * Reason given when, running as root, .htaccess is a symlink or a hard link.
+	 *
+	 * @var string
+	 */
+	private const ROOT_LINK_ERROR = '.htaccess is a symlink or a hard link, which is not followed when running as root (or as a user PHP can\'t identify); run this as the site\'s user.';
 
 	/**
 	 * Marker label used to bracket our managed section.
@@ -67,6 +81,20 @@ class Updater {
 	 * @var int|null|false
 	 */
 	private $fallback_uid = false;
+
+	/**
+	 * Whether the last read_file_locked() with $no_link was refused as unsafe.
+	 *
+	 * @var bool
+	 */
+	private $read_refused = false;
+
+	/**
+	 * Owner of a new temporary file (false until looked up).
+	 *
+	 * @var int|null|false
+	 */
+	private $temp_owner = false;
 
 	/**
 	 * Validator reused for whole-file checks.
@@ -250,9 +278,9 @@ class Updater {
 			return true;
 		}
 
-		if ( ! $this->refresh_backup_with( $path, $current_raw, true ) ) {
+		if ( ! $this->refresh_backup_with( $path, $current_raw, true, $fp ) ) {
 			$this->release_lock( $fp );
-			$this->last_error = 'Could not refresh the backup; .htaccess was not changed.';
+			$this->last_error = '' !== $this->last_error ? $this->last_error : 'Could not refresh the backup; .htaccess was not changed.';
 			return false;
 		}
 
@@ -708,18 +736,24 @@ class Updater {
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param string      $path      Htaccess file path.
-	 * @param string|null $current   Contents already read under the lock. Read from disk when null.
-	 * @param bool        $validated Whether $current already passed is_safe_base().
+	 * @param string        $path      Htaccess file path.
+	 * @param string|null   $current   Contents already read under the lock. Read from disk when null.
+	 * @param bool          $validated Whether $current already passed is_safe_base().
+	 * @param resource|null $fp        The locked .htaccess handle $current was read from, if any.
 	 * @return bool True if the backup is up to date (or was kept), false on failure.
 	 */
-	protected function refresh_backup_with( $path, $current = null, $validated = false ) {
+	protected function refresh_backup_with( $path, $current = null, $validated = false, $fp = null ) {
 		$backup = $this->get_backup_path( $path );
 
 		if ( null === $current ) {
 			// Not read_file() (a subclass may override it with a plain read): a
 			// full locked read that, as root, won't follow a symlink.
 			$current = $this->read_file_locked( $path, null, true );
+			// Refused as unsafe for root (a link, or private to root): no backup.
+			if ( $this->read_refused ) {
+				$this->last_error = $this->folder_owner_can_read( $path ) ? self::ROOT_LINK_ERROR : self::PRIVATE_FILE_ERROR;
+				return false;
+			}
 		}
 
 		// An empty file has nothing worth keeping: leave the existing backup
@@ -731,6 +765,13 @@ class Updater {
 		// Only replace the backup with content that is known-good, so a bad
 		// read can never overwrite the last good copy.
 		if ( ! $validated && ! $this->is_safe_base( $path, $current ) ) {
+			return false;
+		}
+
+		// As root the backup is created as the folder's owner: don't copy a
+		// .htaccess they can't read into it.
+		if ( ! $this->folder_owner_can_read( $path, $fp ) ) {
+			$this->last_error = self::PRIVATE_FILE_ERROR;
 			return false;
 		}
 
@@ -765,7 +806,7 @@ class Updater {
 
 		// Never restore an empty or invalid backup over the live file.
 		if ( ! $this->is_restorable_backup( $buf ) ) {
-			$this->last_error = 'Backup is empty or invalid; not restoring.';
+			$this->last_error = '' !== $this->last_error ? $this->last_error : 'Backup is empty or invalid; not restoring.';
 			$this->report_refusal();
 			return false;
 		}
@@ -808,12 +849,13 @@ class Updater {
 	 *
 	 * @param string     $path      File path.
 	 * @param float|null $deadline  Optional microtime() by which the lock must be taken.
-	 * @param bool       $no_link   As root, don't read the file through a symlink (the
-	 *                              site's user owns the folder and could point it anywhere).
+	 * @param bool       $no_link   As root, don't read the file through a link, or one the
+	 *                              site's user couldn't read (see is_safe_to_read_as_root()).
 	 * @return string
 	 */
 	protected function read_file_locked( $path, $deadline = null, $no_link = false ) {
-		$path = (string) $path;
+		$this->read_refused = false;
+		$path               = (string) $path;
 		if ( '' === $path || ! is_readable( $path ) ) {
 			return '';
 		}
@@ -825,10 +867,8 @@ class Updater {
 		if ( false === $fp ) {
 			return '';
 		}
-		// As root, a symlink planted by the site's user (who owns the folder)
-		// could point at a file that user can't read; a restore or a backup
-		// would then copy it into a file they own.
-		if ( $no_link && $this->might_run_as_root() && ! $this->opened_path_itself( $fp, $path ) ) {
+		$this->read_refused = $no_link && ! $this->is_safe_to_read_as_root( $fp, $path );
+		if ( $this->read_refused ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			return '';
@@ -912,9 +952,13 @@ class Updater {
 			return false;
 		}
 		// A file just created must be the path itself. As root, an existing
-		// one must be too: through a symlink, root would read its target into
-		// the site user's backup and write the block into it.
-		if ( ( ! $existed || $this->might_run_as_root() ) && ! $this->opened_path_itself( $fp, $path ) ) {
+		// one must be too, and its only link: through a symlink or a hard link,
+		// root would read another file into the site user's backup and write
+		// the block into it.
+		$bad_link = $existed
+			? $this->might_run_as_root( $path ) && ! $this->opened_its_only_link( $fp, $path )
+			: ! $this->opened_path_itself( $fp, $path );
+		if ( $bad_link ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			$this->leave_module_lock();
@@ -1321,7 +1365,7 @@ class Updater {
 		if ( false === $fp ) {
 			return false;
 		}
-		$text = ( $this->might_run_as_root() && ! $this->opened_path_itself( $fp, $note ) ) ? false : stream_get_contents( $fp );
+		$text = $this->is_safe_to_read_as_root( $fp, $note ) ? stream_get_contents( $fp ) : false;
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 		fclose( $fp );
 		return $text;
@@ -1559,6 +1603,46 @@ class Updater {
 	}
 
 	/**
+	 * As root, whether the folder's owner (the site's user) could read a file
+	 * themselves. Root must not copy a file they can't read into one they own
+	 * (the backup, made as them; or .htaccess, from a restored backup or a
+	 * put-back note). Always true when not running as root.
+	 *
+	 * Unix checks the owner's bits for the owner, the group's for members of
+	 * the file's group, and the others' for anyone else. The folder owner's
+	 * secondary groups aren't known here, so for a file outside their primary
+	 * group both the group and others' bits must allow reading (fail closed).
+	 * ACLs aren't considered.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string        $path File path.
+	 * @param resource|null $fp   Its open handle, if any (checked rather than the path).
+	 * @return bool
+	 */
+	protected function folder_owner_can_read( $path, $fp = null ) {
+		if ( ! $this->running_as_root() ) {
+			return true;
+		}
+		$owner = $this->folder_owner( $path );
+		clearstatcache( true, (string) $path );
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a missing file is handled below.
+		$stat = null !== $fp ? fstat( $fp ) : @stat( (string) $path );
+		if ( null === $owner || ! is_array( $stat ) ) {
+			// A root-owned folder: the backup stays root's too.
+			return null === $owner;
+		}
+		$mode = (int) $stat['mode'];
+		if ( (int) $stat['uid'] === $owner[0] ) {
+			return 0 !== ( $mode & 0400 );
+		}
+		if ( (int) $stat['gid'] === $owner[1] ) {
+			return 0 !== ( $mode & 0040 );
+		}
+		return 0044 === ( $mode & 0044 );
+	}
+
+	/**
 	 * The user and group a file created in $file's folder should get: the
 	 * folder's owner and that user's primary group. Null for a root-owned
 	 * folder (nothing to hand over) or when they can't be read.
@@ -1663,6 +1747,44 @@ class Updater {
 	}
 
 	/**
+	 * Whether a file in the site's folder may be read when running as root
+	 * (always, otherwise).
+	 *
+	 * The site's user owns the folder, so a link they plant (symlink or hard
+	 * link) could point at any file, and root would then copy it into a file
+	 * they own (a restored .htaccess, a backup or a note). So, as root (or
+	 * as a user PHP can't identify), only the path's own single-link file is
+	 * read, and only if the site's user could read it themselves.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param resource $fp   Open handle.
+	 * @param string   $path Path it was opened by.
+	 * @return bool
+	 */
+	protected function is_safe_to_read_as_root( $fp, $path ) {
+		if ( $this->might_run_as_root( $path ) && ! $this->opened_its_only_link( $fp, $path ) ) {
+			return false;
+		}
+		return $this->folder_owner_can_read( $path, $fp );
+	}
+
+	/**
+	 * Whether an open handle is the file at $path itself and that file has no
+	 * other hard link (one the site's user could have made to another file).
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param resource $fp   Open handle.
+	 * @param string   $path Path it was opened by.
+	 * @return bool
+	 */
+	protected function opened_its_only_link( $fp, $path ) {
+		$open = fstat( $fp );
+		return is_array( $open ) && 1 === (int) $open['nlink'] && $this->opened_path_itself( $fp, $path );
+	}
+
+	/**
 	 * Whether write_file_atomic() may replace $path.
 	 *
 	 * The backup and the pending-write note are this module's own files,
@@ -1696,23 +1818,63 @@ class Updater {
 	}
 
 	/**
-	 * Whether this process may run as root: it does, or its user can't be
-	 * told (see effective_uid()). Symlinks in the site's folder are then
-	 * treated as untrusted, the same as for root.
+	 * Whether this process may run as root, for links in $path's folder: it
+	 * does, or its user can't be told (see effective_uid()). Links there are
+	 * then treated as untrusted, the same as for root.
+	 *
+	 * An unknown user that creates files owned by the folder's (non-root)
+	 * owner is that owner: root's files are never remapped to the site's
+	 * user (root squashing gives them to "nobody").
 	 *
 	 * @since 1.2.0
 	 *
+	 * @param string $path A file in the folder.
 	 * @return bool
 	 */
-	protected function might_run_as_root() {
-		return $this->running_as_root() || ( null === $this->effective_uid() && '\\' !== DIRECTORY_SEPARATOR );
+	protected function might_run_as_root( $path ) {
+		if ( $this->running_as_root() ) {
+			return true;
+		}
+		if ( null !== $this->effective_uid() || '\\' === DIRECTORY_SEPARATOR ) {
+			return false;
+		}
+		$creates_as = $this->temp_file_owner();
+		$dir        = dirname( (string) $path );
+		clearstatcache( true, $dir );
+		return null === $creates_as || 0 === $creates_as || fileowner( $dir ) !== $creates_as;
+	}
+
+	/**
+	 * Owner of a new temporary file (who this process creates files as), or null.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return int|null
+	 */
+	protected function temp_file_owner() {
+		if ( false === $this->temp_owner ) {
+			$this->temp_owner = null;
+			// Silenced: open_basedir may refuse the temporary folder.
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			$fp = @tmpfile();
+			if ( false !== $fp ) {
+				$stat = fstat( $fp );
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+				fclose( $fp );
+				$this->temp_owner = is_array( $stat ) ? (int) $stat['uid'] : null;
+			}
+		}
+		return $this->temp_owner;
 	}
 
 	/**
 	 * The effective user ID of this process, or null if it can't be told.
 	 *
 	 * Uses the posix extension (hosts may disable it), else /proc/self/status
-	 * on Linux, else the owner of a new temporary file. Windows has no root.
+	 * on Linux. Nothing else is taken as proof (a temporary file's owner can
+	 * be remapped, e.g. root squashed on NFS): unknown is null, which
+	 * might_run_as_root() treats as root unless new files go to the site
+	 * folder's own (non-root) owner. Windows has no root.
 	 *
 	 * @since 1.2.0
 	 *
@@ -1739,26 +1901,10 @@ class Updater {
 	 * @return int|null
 	 */
 	protected function effective_uid_without_posix() {
-		// /proc first: a temporary file's owner can be remapped (e.g. root
-		// squashed on an NFS temp folder). Silenced: open_basedir or a missing
-		// /proc must not raise a warning.
+		// Silenced: open_basedir or a missing /proc must not raise a warning.
 		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- small local status file.
 		$status = @file_get_contents( '/proc/self/status' );
-		$uid    = is_string( $status ) ? $this->effective_uid_from_status( $status ) : null;
-		if ( null !== $uid ) {
-			return $uid;
-		}
-		// Elsewhere (macOS, BSD, or /proc outside open_basedir): a new file
-		// belongs to the effective user.
-		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-		$fp = @tmpfile();
-		if ( false === $fp ) {
-			return null;
-		}
-		$stat = fstat( $fp );
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-		fclose( $fp );
-		return is_array( $stat ) ? (int) $stat['uid'] : null;
+		return is_string( $status ) ? $this->effective_uid_from_status( $status ) : null;
 	}
 
 	/**
@@ -1845,7 +1991,9 @@ class Updater {
 
 	/**
 	 * Read the backup in full under a shared lock, or '' if it can't be read
-	 * completely. As root, a backup that is a symlink is not read.
+	 * completely. As root it isn't read if it's a link or the site's user
+	 * couldn't read it (see is_safe_to_read_as_root()); get_last_error() then
+	 * says so.
 	 *
 	 * @since 1.2.0
 	 *
@@ -1853,7 +2001,12 @@ class Updater {
 	 * @return string
 	 */
 	public function read_backup_file( $backup ) {
-		return $this->read_file_locked( $backup, null, true );
+		$this->last_error = '';
+		$text             = $this->read_file_locked( $backup, null, true );
+		if ( $this->read_refused ) {
+			$this->last_error = self::UNSAFE_BACKUP_ERROR;
+		}
+		return $text;
 	}
 
 	/**
@@ -1906,6 +2059,12 @@ class Updater {
 		$mode = null;
 		if ( file_exists( $path ) && ! is_link( $path ) ) {
 			$mode = fileperms( $path );
+			// As root, one left root-owned (e.g. no posix extension, umask 077)
+			// must become readable by the site's user, or restores would refuse
+			// it (see is_safe_to_read_as_root()). Its contents passed that check.
+			if ( $this->running_as_root() && 0 === $this->owner_of( $path ) ) {
+				$mode |= 0044;
+			}
 		}
 
 		// Write tmp file (binary, no truncation surprises).
@@ -1965,8 +2124,9 @@ class Updater {
 	/**
 	 * Create write_file_atomic()'s tmp file, failing if anything is already there.
 	 *
-	 * As root the tmp file is created with the target's permissions already
-	 * set (through the umask) rather than chmod()-ed afterwards: chmod() goes
+	 * As root the tmp file is created with its final permissions already set
+	 * (the target's, or 0644 for a new file; through the umask) rather than
+	 * chmod()-ed afterwards: chmod() goes
 	 * by path and follows symlinks, and the site's user owns the folder, so
 	 * they could swap the tmp file for a symlink and have root change the
 	 * permissions of any file. Other users keep the chmod() (it can only
@@ -1984,8 +2144,14 @@ class Updater {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 			return fopen( $tmp, 'xb' );
 		};
-		if ( null === $mode || ! $this->running_as_root() ) {
+		if ( ! $this->running_as_root() ) {
 			return $this->open_new_file( $tmp, $open );
+		}
+		// As root, a new backup or note gets 0644 whatever root's umask is: if
+		// it ends up root-owned (no posix extension), the site's user must
+		// still be able to read it (see is_safe_to_read_as_root()).
+		if ( null === $mode ) {
+			$mode = 0644;
 		}
 		// Read and write bits only: neither file is ever executed.
 		$previous = umask( 0777 & ~( $mode & 0666 ) );
@@ -2022,6 +2188,18 @@ class Updater {
 	protected function owns_folder_of( $fp, $file ) {
 		$stat = fstat( $fp );
 		return is_array( $stat ) && fileowner( dirname( (string) $file ) ) === $stat['uid'];
+	}
+
+	/**
+	 * A file's owner (user ID), or false.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $path File path.
+	 * @return int|false
+	 */
+	protected function owner_of( $path ) {
+		return fileowner( (string) $path );
 	}
 
 	/**

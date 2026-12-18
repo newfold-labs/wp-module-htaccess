@@ -473,7 +473,8 @@ class Scanner {
 		// short read can end on a valid boundary and still pass validation.
 		$backup_raw = (string) $this->updater->read_backup_file( $src );
 		if ( ! $this->is_restorable_backup( $backup_raw ) ) {
-			$this->refuse_restore( $result, 'Backup is empty or invalid; not restoring.' );
+			$reason = '' === $backup_raw ? $this->updater->get_last_error() : '';
+			$this->refuse_restore( $result, '' !== $reason ? $reason : 'Backup is empty or invalid; not restoring.' );
 			return $result;
 		}
 

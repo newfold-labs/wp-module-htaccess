@@ -2493,7 +2493,9 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	 * @param array         $options  'fail_write': the write fails and the previous contents are put back;
 	 *                                'foreign_folder': report the folder as another user's;
 	 *                                'fail_sync': tmp file names (e.g. '.htaccess.nfd-pending.tmp') whose sync fails;
-	 *                                'fail_folder_sync': syncing the folder fails.
+	 *                                'fail_folder_sync': syncing the folder fails;
+	 *                                'folder_owner': array( uid, gid ) to report as the folder's owner;
+	 *                                'root_owned': files to report as owned by root (basenames).
 	 * @return Updater
 	 */
 	private function step_recording_updater( $root = false, $on_tmp = null, $sync_ok = null, $options = array() ) {
@@ -2550,6 +2552,12 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			}
 			protected function owns_folder_of( $fp, $file ) {
 				return empty( $this->options['foreign_folder'] ) && parent::owns_folder_of( $fp, $file );
+			}
+			protected function owner_of( $path ) {
+				return in_array( basename( $path ), $this->option_list( 'root_owned' ), true ) ? 0 : parent::owner_of( $path );
+			}
+			protected function folder_owner( $file ) {
+				return array_key_exists( 'folder_owner', $this->options ) ? $this->options['folder_owner'] : parent::folder_owner( $file );
 			}
 			protected function get_htaccess_path() {
 				return $this->test_path;
@@ -2911,7 +2919,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$root = $this->step_recording_updater( true );
 
 		$this->assertFalse( $root->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
-		$this->assertSame( ".htaccess is a symlink, which is not followed when running as root (or as a user PHP can't identify); run this as the site's user.", $root->get_last_error() );
+		$this->assertSame( ".htaccess is a symlink or a hard link, which is not followed when running as root (or as a user PHP can't identify); run this as the site's user.", $root->get_last_error() );
 		$this->assertFalse( $root->write_locked( $this->path, "# BEGIN Other\n# END Other\n" ) );
 		// Nothing read, so the backup is kept as it is (here: none).
 		$root->call( 'refresh_single_backup', $this->path );
@@ -2984,12 +2992,13 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	/**
 	 * Updater reporting a given effective user ID (null: can't be told).
 	 *
-	 * @param int|null $uid Effective user ID.
+	 * @param int|null $uid        Effective user ID.
+	 * @param int|null $temp_owner Owner its new temporary files get (null: none can be made).
 	 * @return Updater
 	 */
-	private function uid_updater( $uid ) {
+	private function uid_updater( $uid, $temp_owner = null ) {
 		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
-		return new class( $this->path, $uid ) extends Updater {
+		return new class( $this->path, $uid, $temp_owner ) extends Updater {
 			/**
 			 * Test file.
 			 *
@@ -3003,10 +3012,21 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			 * @var int|null
 			 */
 			private $uid;
-			public function __construct( $test_path, $uid ) {
+
+			/**
+			 * Temporary file owner to report.
+			 *
+			 * @var int|null
+			 */
+			private $temp;
+			public function __construct( $test_path, $uid, $temp ) {
 				parent::__construct();
 				$this->test_path = $test_path;
 				$this->uid       = $uid;
+				$this->temp      = $temp;
+			}
+			protected function temp_file_owner() {
+				return $this->temp;
 			}
 			protected function get_htaccess_path() {
 				return $this->test_path;
@@ -3041,7 +3061,12 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		symlink( $target, $this->path );
 
 		$unknown = $this->uid_updater( null );
-		$this->assertTrue( $unknown->call( 'might_run_as_root' ) );
+		$this->assertTrue( $unknown->call( 'might_run_as_root', $this->path ) );
+		// Squashed root (files go to "nobody") is still treated as root.
+		$this->assertTrue( $this->uid_updater( null, 65534 )->call( 'might_run_as_root', $this->path ) );
+		$this->assertTrue( $this->uid_updater( null, 0 )->call( 'might_run_as_root', $this->path ) );
+		// New files go to the folder's (non-root) owner: this is that user.
+		$this->assertFalse( $this->uid_updater( null, fileowner( $this->dir ) )->call( 'might_run_as_root', $this->path ) );
 		$this->assertFalse( $unknown->call( 'running_as_root' ) );
 		$this->assertFalse( $unknown->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
 		$this->assertSame( self::GOOD, $this->get( $target ) );
@@ -3055,7 +3080,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		unlink( $this->path . '.nfd-pending' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- removing a test symlink.
 
 		$user = $this->uid_updater( 1000 );
-		$this->assertFalse( $user->call( 'might_run_as_root' ) );
+		$this->assertFalse( $user->call( 'might_run_as_root', $this->path ) );
 		$this->assertTrue( $user->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
 		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $target ) );
 	}
@@ -3077,12 +3102,13 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 	}
 
 	/**
-	 * Without the posix extension the effective user is still found (from
-	 * /proc on Linux, else a temporary file's owner), and matches what posix reports.
+	 * Without the posix extension the effective user is read from /proc on
+	 * Linux and matches what posix reports; elsewhere it is unknown (null),
+	 * never guessed from a temporary file's owner.
 	 *
 	 * @return void
 	 */
-	public function test_the_effective_uid_is_found_without_posix() {
+	public function test_without_posix_the_effective_uid_comes_only_from_proc() {
 		if ( ! function_exists( 'posix_geteuid' ) || '\\' === DIRECTORY_SEPARATOR ) {
 			$this->markTestSkipped( 'Needs posix to compare against.' );
 		}
@@ -3094,7 +3120,9 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		};
 		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
 
-		$this->assertSame( posix_geteuid(), $updater->call( 'effective_uid_without_posix' ) );
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- probing for /proc.
+		$expected = is_string( @file_get_contents( '/proc/self/status' ) ) ? posix_geteuid() : null;
+		$this->assertSame( $expected, $updater->call( 'effective_uid_without_posix' ) );
 		$this->assertSame( posix_geteuid(), $updater->call( 'effective_uid' ) );
 	}
 
@@ -3112,5 +3140,170 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		} else {
 			$this->assertNull( $result );
 		}
+	}
+
+	/**
+	 * As root the backup is made as the folder's owner, so a .htaccess that
+	 * user can't read is left alone rather than copied where they can read it.
+	 *
+	 * @return void
+	 */
+	public function test_as_root_a_private_htaccess_is_not_copied_into_the_backup() {
+		$me    = fileowner( $this->path );
+		$group = filegroup( $this->path );
+		$cases = array(
+			// File mode, folder owner, whether the update may go ahead.
+			array( 0600, array( $me, $group ), true ),
+			array( 0600, array( $me + 1, $group + 1 ), false ),
+			array( 0640, array( $me + 1, $group ), true ),
+			array( 0604, array( $me + 1, $group + 1 ), false ),
+			array( 0644, array( $me + 1, $group + 1 ), true ),
+		);
+		foreach ( $cases as $i => list( $mode, $owner, $allowed ) ) {
+			$this->put( $this->path, self::GOOD );
+			chmod( $this->path, $mode );
+			wp_delete_file( $this->backup_path() );
+			$updater = $this->step_recording_updater( true, null, null, array( 'folder_owner' => $owner ) );
+
+			$this->assertSame( $allowed, $updater->apply_managed_block( self::BODY . "\n# $i", 'example.com', '1.1.1' ), "case $i" );
+			if ( ! $allowed ) {
+				$this->assertSame( ".htaccess can't be read by the site's user (the folder's owner), and its backup would be theirs; not writing as root. Run this as the file's owner, or make it readable by the site's user.", $updater->get_last_error(), "case $i" );
+				$this->assertFileDoesNotExist( $this->backup_path(), "case $i" );
+				$this->assertSame( self::GOOD, $this->get( $this->path ), "case $i" );
+			}
+		}
+
+		// A root-owned folder: the backup stays root's, so nothing to protect.
+		chmod( $this->path, 0600 );
+		$this->assertTrue( $this->step_recording_updater( true, null, null, array( 'folder_owner' => null ) )->apply_managed_block( self::BODY . "\n# root folder", 'example.com', '1.1.1' ) );
+
+		// An empty file makes no backup, so there's nothing to keep private.
+		$this->put( $this->path, '' );
+		chmod( $this->path, 0600 );
+		$this->assertTrue( $this->step_recording_updater( true, null, null, array( 'folder_owner' => array( $me + 1, $group + 1 ) ) )->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+
+		// The 1.1.0 refresh_single_backup() is checked too.
+		$this->put( $this->path, self::GOOD );
+		chmod( $this->path, 0600 );
+		wp_delete_file( $this->backup_path() );
+		$legacy = $this->step_recording_updater( true, null, null, array( 'folder_owner' => array( $me + 1, $group + 1 ) ) );
+		// The file isn't even read (see is_safe_to_read_as_root()), so no backup is made.
+		$this->assertFalse( $legacy->call( 'refresh_single_backup', $this->path ) );
+		$this->assertSame( ".htaccess can't be read by the site's user (the folder's owner), and its backup would be theirs; not writing as root. Run this as the file's owner, or make it readable by the site's user.", $legacy->get_last_error() );
+		$this->assertFileDoesNotExist( $this->backup_path() );
+
+		// Not root: nothing to check (the backup is this user's own).
+		chmod( $this->path, 0600 );
+		$this->assertTrue( $this->step_recording_updater( false, null, null, array( 'folder_owner' => array( $me + 1, $group + 1 ) ) )->apply_managed_block( self::BODY . "\n# user", 'example.com', '1.1.1' ) );
+	}
+
+	/**
+	 * As root, a hard link is treated like a symlink: a hard-linked
+	 * .htaccess is not written, and a hard-linked backup or note is not read
+	 * (the site's user could link them to another file).
+	 *
+	 * @return void
+	 */
+	public function test_as_root_hard_links_are_not_followed() {
+		$other = dirname( $this->path ) . '/other';
+		$this->put( $other, self::GOOD );
+		link( $other, $this->backup_path() );
+		link( $other, $this->path . '.nfd-pending' );
+		$root = $this->step_recording_updater( true );
+
+		$this->assertSame( '', $root->read_backup_file( $this->backup_path() ) );
+		$this->assertFalse( $root->call( 'read_pending_note', $this->path . '.nfd-pending' ) );
+		$this->assertSame( self::GOOD, $this->step_recording_updater()->read_backup_file( $this->backup_path() ) );
+		wp_delete_file( $this->backup_path() );
+		wp_delete_file( $this->path . '.nfd-pending' );
+
+		wp_delete_file( $this->path );
+		link( $other, $this->path );
+		$this->assertFalse( $root->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$this->assertSame( ".htaccess is a symlink or a hard link, which is not followed when running as root (or as a user PHP can't identify); run this as the site's user.", $root->get_last_error() );
+		$this->assertSame( self::GOOD, $this->get( $other ) );
+	}
+
+	/**
+	 * As root, a backup or note the site's user couldn't read (e.g. a
+	 * root-only file they hard-linked in, then removed the original) is not
+	 * read, so it is never restored into their .htaccess.
+	 *
+	 * @return void
+	 */
+	public function test_as_root_a_backup_the_site_user_cannot_read_is_not_restored() {
+		$me      = fileowner( $this->path );
+		$group   = filegroup( $this->path );
+		$foreign = array( 'folder_owner' => array( $me + 1, $group + 1 ) );
+		$this->put( $this->backup_path(), self::GOOD );
+		$this->put( $this->path . '.nfd-pending', hash( 'sha256', self::GOOD ) );
+		chmod( $this->backup_path(), 0600 );
+		chmod( $this->path . '.nfd-pending', 0600 );
+		$root = $this->step_recording_updater( true, null, null, $foreign );
+
+		$this->assertSame( '', $root->read_backup_file( $this->backup_path() ) );
+		$this->assertFalse( $root->call( 'read_pending_note', $this->path . '.nfd-pending' ) );
+		$this->put( $this->path, '' );
+		$this->assertFalse( $root->call( 'restore_backup', $this->path ) );
+		$unsafe = "The backup (.htaccess.nfd-backup) is a link, or the site's user couldn't read it; not using it as root.";
+		$this->assertSame( $unsafe, $root->get_last_error() );
+		$this->assertSame( '', $this->get( $this->path ) );
+		$result = $this->scanner( null, 500, $root )->force_restore_latest_backup( $this->context( 'https://example.com' ), array(), '1.1.1' );
+		$this->assertFalse( $result['restored'] );
+		$this->assertContains( $unsafe, $result['full_file_issues'] );
+
+		// Readable by the site's user: read as usual.
+		chmod( $this->backup_path(), 0644 );
+		$this->assertSame( self::GOOD, $root->read_backup_file( $this->backup_path() ) );
+		$this->assertSame( self::GOOD, $this->step_recording_updater( false, null, null, $foreign )->read_backup_file( $this->backup_path() ) );
+	}
+
+	/**
+	 * As root, a new backup or note is readable by the site's user whatever
+	 * root's umask is, so a root-owned one (no posix extension) can still be
+	 * restored later.
+	 *
+	 * @return void
+	 */
+	public function test_as_root_new_backups_are_readable_whatever_the_umask() {
+		$umask = umask( 077 );
+		try {
+			$this->assertTrue( $this->step_recording_updater( true )->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		} finally {
+			umask( $umask );
+		}
+		clearstatcache();
+		$this->assertSame( 0644, fileperms( $this->backup_path() ) & 0777 );
+
+		// A root-owned one left owner-only by an earlier run is made readable
+		// when root replaces it; the site user's own keep their mode.
+		chmod( $this->backup_path(), 0600 );
+		$this->assertTrue( $this->step_recording_updater( true, null, null, array( 'root_owned' => array( '.htaccess.nfd-backup' ) ) )->apply_managed_block( self::BODY . "\n# again", 'example.com', '1.1.1' ) );
+		clearstatcache();
+		$this->assertSame( 0644, fileperms( $this->backup_path() ) & 0777 );
+		chmod( $this->backup_path(), 0600 );
+		$this->assertTrue( $this->step_recording_updater( true )->apply_managed_block( self::BODY . "\n# once more", 'example.com', '1.1.1' ) );
+		clearstatcache();
+		$this->assertSame( 0600, fileperms( $this->backup_path() ) & 0777 );
+	}
+
+	/**
+	 * A read refused as unsafe doesn't leave its reason on a later, ordinary
+	 * read of a missing backup.
+	 *
+	 * @return void
+	 */
+	public function test_a_refused_read_does_not_stick() {
+		$me    = fileowner( $this->path );
+		$group = filegroup( $this->path );
+		$root  = $this->step_recording_updater( true, null, null, array( 'folder_owner' => array( $me + 1, $group + 1 ) ) );
+		$this->put( $this->backup_path(), self::GOOD );
+		chmod( $this->backup_path(), 0600 );
+		$this->assertSame( '', $root->read_backup_file( $this->backup_path() ) );
+		$this->assertNotSame( '', $root->get_last_error() );
+
+		wp_delete_file( $this->backup_path() );
+		$this->assertSame( '', $root->read_backup_file( $this->backup_path() ) );
+		$this->assertSame( '', $root->get_last_error() );
 	}
 }
