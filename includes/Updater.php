@@ -746,7 +746,9 @@ class Updater {
 			return '';
 		}
 		$buf = stream_get_contents( $fp );
-		if ( ! $this->is_complete_read( $fp, $buf ) ) {
+		// A writer that replaced the file by rename() while we opened it leaves
+		// us reading the old copy: treat that as a failed read, not the file.
+		if ( ! $this->is_complete_read( $fp, $buf ) || ! $this->is_same_file( $fp, $path ) ) {
 			$buf = '';
 		}
 		flock( $fp, LOCK_UN );

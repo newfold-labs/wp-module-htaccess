@@ -1546,4 +1546,62 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$this->assertNotNull( $updater->deadlines[0] );
 		$this->assertSame( array( $updater->deadlines[0] ), array_values( array_unique( $updater->deadlines, SORT_REGULAR ) ) );
 	}
+
+	/**
+	 * A file replaced by rename() while the no-op preview reads it isn't taken
+	 * as the file: the locked path reads the live file and updates it.
+	 *
+	 * @return void
+	 */
+	public function test_a_rename_during_the_preview_read_is_not_a_no_op() {
+		$this->assertTrue( $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+
+		// Another writer's new file, without our block, renamed over .htaccess
+		// after the preview opened the old one.
+		$theirs = $this->dir . DIRECTORY_SEPARATOR . 'theirs.tmp';
+		$this->put( $theirs, self::GOOD );
+
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path, $theirs ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+
+			/**
+			 * File to rename over the test file once, on the first shared lock.
+			 *
+			 * @var string|null
+			 */
+			private $theirs;
+			public function __construct( $test_path, $theirs ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+				$this->theirs    = $theirs;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function scan_for_issues() {
+				return false;
+			}
+			protected function acquire_lock( $fp, $operation, $deadline = null ) {
+				if ( LOCK_SH === $operation && null !== $this->theirs ) {
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- simulating another writer.
+					rename( $this->theirs, $this->test_path );
+					$this->theirs = null;
+				}
+				return parent::acquire_lock( $fp, $operation, $deadline );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertTrue( $updater->apply_managed_block( self::BODY, 'example.com', '1.1.1' ) );
+		$live = $this->get( $this->path );
+		$this->assertStringStartsWith( self::GOOD, $live );
+		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $live );
+	}
+
 }
