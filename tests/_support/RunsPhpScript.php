@@ -19,16 +19,25 @@ trait RunsPhpScript {
 	 * only what the script prints. stderr goes to a file, so a chatty child
 	 * can't fill a pipe we aren't reading yet.
 	 *
-	 * @param string $name Script file name in tests/_data.
+	 * @param string   $name Script file name in tests/_data.
+	 * @param string[] $args Extra arguments for the script (after the autoload path).
+	 * @param string[] $ini  Extra php.ini settings for the child, e.g. array( 'disable_functions' => 'flock' ).
 	 * @return array { @type int exit, @type string stdout, @type string stderr }
 	 */
-	private function run_php_script( $name ) {
+	private function run_php_script( $name, $args = array(), $ini = array() ) {
 		if ( ! function_exists( 'proc_open' ) ) {
 			$this->markTestSkipped( 'proc_open() is not available.' );
 		}
 		$script   = dirname( __DIR__ ) . '/_data/' . $name;
 		$autoload = dirname( __DIR__, 2 ) . '/vendor/autoload.php';
-		$cmd      = escapeshellarg( PHP_BINARY ) . ' -d display_errors=stderr ' . escapeshellarg( $script ) . ' ' . escapeshellarg( $autoload );
+		$cmd      = escapeshellarg( PHP_BINARY ) . ' -d display_errors=stderr';
+		foreach ( $ini as $key => $value ) {
+			$cmd .= ' -d ' . escapeshellarg( $key . '=' . $value );
+		}
+		$cmd .= ' ' . escapeshellarg( $script ) . ' ' . escapeshellarg( $autoload );
+		foreach ( $args as $arg ) {
+			$cmd .= ' ' . escapeshellarg( $arg );
+		}
 
 		$stderr_file = tempnam( get_temp_dir(), 'nfd-htaccess-php' );
 		$pipes_spec  = array(

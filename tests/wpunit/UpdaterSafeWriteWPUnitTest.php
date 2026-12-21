@@ -12,6 +12,8 @@ namespace NewfoldLabs\WP\Module\Htaccess;
  */
 class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase {
 
+	use RunsPhpScript;
+
 	/**
 	 * A complete, valid .htaccess.
 	 *
@@ -921,16 +923,21 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			return $marker;
 		};
 
+		// A legacy block to remove: the migration step protects the managed
+		// block by its marker, which must not come from the filter under the lock.
+		$this->put( $this->path, self::GOOD . "# BEGIN Legacy Test\nHeader set Y \"1\"\n# END Legacy Test\n" );
+
 		Api::registry()->register( $fragment );
 		add_filter( 'nfd_htaccess_known_block_formats', $formats_filter );
 		add_filter( 'nfd_htaccess_marker_label', $marker_filter );
-		$result = $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1' );
+		$result = $this->updater()->apply_managed_block( self::BODY, 'example.com', '1.1.1', array( 'Legacy Test' ) );
 		remove_filter( 'nfd_htaccess_marker_label', $marker_filter );
 		remove_filter( 'nfd_htaccess_known_block_formats', $formats_filter );
 		Api::registry()->unregister( 'test-lock-probe' );
 
 		$this->assertTrue( $result );
 		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
+		$this->assertStringNotContainsString( 'Legacy Test', $this->get( $this->path ) );
 		$this->assertContains( 'free', $probes );
 		$this->assertNotContains( 'blocked', $probes );
 	}
@@ -1083,7 +1090,7 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 			protected function scan_for_issues() {
 				return true;
 			}
-			protected function write_locked_unhooked( $path, $data, $guard = null, $create = false ) {
+			protected function write_locked_unhooked( $path, $data, $guard = null, $create = false, $deadline = null ) {
 				$this->last_error = 'Timed out waiting for the .htaccess lock.';
 				return false;
 			}
@@ -1888,12 +1895,22 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		$set( $key, array( 'body' => self::BODY ) );
 		$this->put( $this->path, '' );
 
-		$result = $this->scanner( null, 200 )->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+		$scanner                  = $this->scanner( null, 200 );
+		list( $result, $reasons ) = $this->collect_refusals(
+			function () use ( $scanner ) {
+				return $scanner->restore_latest_backup_verified( $this->context( 'https://example.com' ), array(), '1.1.1' );
+			}
+		);
 
 		$this->assertFalse( $result['restored'] );
 		$this->assertTrue( $result['nfd_remediated'] );
 		$this->assertStringContainsString( '# BEGIN NFD Htaccess', $this->get( $this->path ) );
 		$this->assertStringContainsString( 'Header set X "1"', $this->get( $this->path ) );
+		// The report describes the repaired file; precheck keeps the diagnosis.
+		$this->assertTrue( $result['full_file_valid'] );
+		$this->assertSame( array(), $result['full_file_issues'] );
+		$this->assertFalse( $result['precheck']['file_valid'] );
+		$this->assertSame( array(), $reasons );
 	}
 
 	/**
@@ -2189,5 +2206,278 @@ class UpdaterSafeWriteWPUnitTest extends \lucatume\WPBrowser\TestCase\WPTestCase
 		} finally {
 			chmod( $lock, 0644 );
 		}
+	}
+
+	/**
+	 * Fragment that renders a fixed body.
+	 *
+	 * @param string $id   Fragment id.
+	 * @param string $body Rendered rules.
+	 * @return Fragment
+	 */
+	private function fragment( $id, $body ) {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- Fragment interface impl in anonymous class
+		return new class( $id, $body ) implements Fragment {
+			/**
+			 * Fragment id.
+			 *
+			 * @var string
+			 */
+			private $id;
+
+			/**
+			 * Rendered rules.
+			 *
+			 * @var string
+			 */
+			private $body;
+			public function __construct( $id, $body ) {
+				$this->id   = $id;
+				$this->body = $body;
+			}
+			public function id() {
+				return $this->id;
+			}
+			public function priority() {
+				return 50;
+			}
+			public function exclusive() {
+				return false;
+			}
+			public function is_enabled( $context ) {
+				return true;
+			}
+			public function render( $context ) {
+				return $this->body;
+			}
+			public function patches( $context ) {
+				return array();
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+	}
+
+	/**
+	 * A composed body only creates a missing block: if another process adds a
+	 * block after the scan's unlocked check, the locked read sees it and the
+	 * block (with fragments this request didn't register) is kept.
+	 *
+	 * @return void
+	 */
+	public function test_a_block_added_after_the_scan_is_kept() {
+		$key    = Options::get_option_name( 'saved_state' );
+		$delete = is_multisite() ? 'delete_site_option' : 'delete_option';
+		$delete( $key );
+
+		$theirs = self::GOOD . "# BEGIN NFD Htaccess\n# BEGIN A\nHeader set A \"1\"\n# END A\n\n# BEGIN B\nHeader set B \"1\"\n# END B\n# END NFD Htaccess\n";
+
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path, $theirs ) extends Updater {
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+
+			/**
+			 * What the other process writes before we get the lock.
+			 *
+			 * @var string|null
+			 */
+			private $theirs;
+			public function __construct( $test_path, $theirs ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+				$this->theirs    = $theirs;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function scan_for_issues() {
+				return false;
+			}
+			protected function open_locked( $path, $deadline = null, $create = false ) {
+				if ( null !== $this->theirs ) {
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- the other writer.
+					file_put_contents( $path, $this->theirs, LOCK_EX );
+					$this->theirs = null;
+				}
+				return parent::open_locked( $path, $deadline, $create );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$scanner   = $this->scanner( null, 200, $updater );
+		$fragments = array( $this->fragment( 'a', "# BEGIN A\nHeader set A \"1\"\n# END A" ) );
+
+		$this->assertFalse( $scanner->remediate( $this->context(), $fragments, '1.1.1' ) );
+		$this->assertSame( $theirs, $this->get( $this->path ) );
+		$this->assertFileDoesNotExist( $this->backup_path() );
+		$this->assertStringContainsString( 'already has a managed block', $updater->get_last_error() );
+
+		// A block already there before the call is left alone too (caught by
+		// the pre-check read, before the exclusive lock).
+		$this->assertFalse( $updater->create_managed_block( "# BEGIN A\nHeader set A \"1\"\n# END A", 'example.com', '1.1.1' ) );
+		$this->assertSame( $theirs, $this->get( $this->path ) );
+
+		// With no block on disk, the composed body is still written.
+		$this->put( $this->path, self::GOOD );
+		$this->assertTrue( $scanner->remediate( $this->context(), $fragments, '1.1.1' ) );
+		$this->assertStringContainsString( 'Header set A "1"', $this->get( $this->path ) );
+	}
+
+	/**
+	 * On a host that disables flock() (disable_functions), locking reports
+	 * "not supported" instead of a fatal error, and nothing is written.
+	 *
+	 * @return void
+	 */
+	public function test_a_host_with_flock_disabled_does_not_write() {
+		$run = $this->run_php_script( 'write-without-flock.php', array( $this->path ), array( 'disable_functions' => 'flock' ) );
+
+		$this->assertSame( 'no-flock|not-written|File locking is not available (the filesystem does not support it, or flock() is disabled); not writing without a lock.', $run['stdout'], $run['stderr'] );
+		$this->assertSame( self::GOOD, $this->get( $this->path ) );
+	}
+
+	/**
+	 * A read-back that is shorter than the file doesn't count as the new
+	 * contents: the pending-write note stays.
+	 *
+	 * @return void
+	 */
+	public function test_a_short_read_back_does_not_clear_the_pending_note() {
+		$long = self::GOOD . str_repeat( "# padding line\n", 600 );
+		$this->put( $this->path, $long );
+
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class() extends Updater {
+			/**
+			 * Contents of the first write, once it has run.
+			 *
+			 * @var string|null
+			 */
+			private $written = null;
+			protected function put_handle( $fp, $data ) {
+				if ( null === $this->written ) {
+					// The write lands but the truncate fails.
+					$this->written = $data;
+					rewind( $fp );
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
+					fwrite( $fp, $data );
+					fflush( $fp );
+				}
+				// The put-back fails too.
+				return false;
+			}
+			protected function read_handle( $fp ) {
+				$raw = parent::read_handle( $fp );
+				// A short read that stops right after the new contents.
+				return ( null !== $this->written && is_string( $raw ) ) ? substr( $raw, 0, strlen( $this->written ) ) : $raw;
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$this->assertFalse( $updater->write_locked( $this->path, self::GOOD ) );
+		$this->assertStringContainsString( 'could not be put back', $updater->get_last_error() );
+		$this->assertFileExists( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
+		$this->assertSame( strlen( $long ), strlen( $this->get( $this->path ) ) );
+	}
+
+	/**
+	 * A put-back that fails part-way is judged by reading the file again, not
+	 * by an earlier read: the pending-write note stays.
+	 *
+	 * @return void
+	 */
+	public function test_a_failed_put_back_is_read_back_before_clearing_the_note() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class() extends Updater {
+			/**
+			 * Number of put_handle() calls.
+			 *
+			 * @var int
+			 */
+			private $puts = 0;
+			protected function put_handle( $fp, $data ) {
+				++$this->puts;
+				if ( 1 === $this->puts ) {
+					return parent::put_handle( $fp, $data );
+				}
+				// The put-back stops part-way.
+				rewind( $fp );
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
+				fwrite( $fp, substr( $data, 0, 10 ) );
+				ftruncate( $fp, 10 );
+				return false;
+			}
+			protected function read_handle( $fp ) {
+				// Right after the write, the read-back shows the old contents.
+				return 1 === $this->puts ? UpdaterSafeWriteWPUnitTest::GOOD : parent::read_handle( $fp );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		// Same length as the old contents, so the stale read-back looks complete.
+		$this->assertFalse( $updater->write_locked( $this->path, str_replace( 'On', 'Up', self::GOOD ) ) );
+		$this->assertStringContainsString( 'could not be confirmed', $updater->get_last_error() );
+		$this->assertFileExists( $this->dir . DIRECTORY_SEPARATOR . '.htaccess.nfd-pending' );
+	}
+
+	/**
+	 * A restore takes all its locks (backup read, module lock, .htaccess lock)
+	 * within one budget, and so does a plain locked write.
+	 *
+	 * @return void
+	 */
+	public function test_a_restore_shares_one_lock_deadline() {
+		// phpcs:disable Squiz.Commenting.FunctionComment.Missing -- overrides inherit the parent docblocks
+		$updater = new class( $this->path ) extends Updater {
+			/**
+			 * Deadlines passed to acquire_lock().
+			 *
+			 * @var array
+			 */
+			public $deadlines = array();
+
+			/**
+			 * Test file.
+			 *
+			 * @var string
+			 */
+			private $test_path;
+			public function __construct( $test_path ) {
+				parent::__construct();
+				$this->test_path = $test_path;
+			}
+			protected function get_htaccess_path() {
+				return $this->test_path;
+			}
+			protected function acquire_lock( $fp, $operation, $deadline = null ) {
+				$this->deadlines[] = $deadline;
+				return parent::acquire_lock( $fp, $operation, $deadline );
+			}
+		};
+		// phpcs:enable Squiz.Commenting.FunctionComment.Missing
+
+		$broken = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\n";
+		$this->put( $this->path, $broken );
+		$this->put( $this->backup_path(), self::GOOD );
+
+		$result = $this->scanner( null, 500, $updater )->force_restore_latest_backup( $this->context(), array(), '1.1.1' );
+
+		$this->assertTrue( $result['restored'] );
+		// The backup read and the restore's two locks (the scans that follow take their own).
+		$restore = array_slice( $updater->deadlines, 0, 3 );
+		$this->assertCount( 3, $restore );
+		$this->assertNotNull( $restore[0] );
+		$this->assertSame( $restore[0], $restore[1] );
+		$this->assertSame( $restore[0], $restore[2] );
+
+		$updater->deadlines = array();
+		$this->assertTrue( $updater->write_locked( $this->path, self::GOOD . "# changed\n" ) );
+		$this->assertCount( 2, $updater->deadlines );
+		$this->assertNotNull( $updater->deadlines[0] );
+		$this->assertSame( $updater->deadlines[0], $updater->deadlines[1] );
 	}
 }

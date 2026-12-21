@@ -309,7 +309,13 @@ class Scanner {
 		// null, so this must not be read before the guards above have run.
 		$host = ( $context instanceof Context ) ? $context->host() : '';
 
-		// Updater will embed header + checksum and no-op if identical.
+		// Updater will embed header + checksum and no-op if identical. A composed
+		// body goes through create_managed_block(), which checks again under the
+		// lock that the block is still missing: the check above is unlocked, and
+		// another process may add a block before the write.
+		if ( ! $expected['from_saved_state'] ) {
+			return (bool) $this->updater->create_managed_block( $expected_body, $host, $version );
+		}
 		return (bool) $this->updater->apply_managed_block( $expected_body, $host, $version );
 	}
 
@@ -430,7 +436,14 @@ class Scanner {
 
 			$result['full_file_valid']  = (bool) $pre['file_valid'];
 			$result['full_file_issues'] = (array) ( $pre['file_issues'] ?? array() );
-			if ( empty( $pre['file_valid'] ) ) {
+
+			// The repair may have fixed the file (e.g. rebuilt the block in an
+			// emptied one): report the file as it is now. precheck keeps the
+			// original diagnosis.
+			if ( $result['nfd_remediated'] && empty( $pre['file_valid'] ) ) {
+				$this->check_current_file( $path, $result );
+			}
+			if ( empty( $result['full_file_valid'] ) ) {
 				// Make the skipped restore visible (CLI warnings, writeRefused for the daily scan).
 				$this->refuse_restore(
 					$result,
@@ -471,7 +484,9 @@ class Scanner {
 		// restore exactly the contents that were validated (not a second read).
 		// The backup is read under a shared lock and must be read in full: a
 		// short read can end on a valid boundary and still pass validation.
-		$backup_raw = (string) $this->updater->read_complete_file( $src );
+		// One lock budget for the backup read and the write's two locks.
+		$deadline   = $this->updater->lock_deadline();
+		$backup_raw = (string) $this->updater->read_complete_file( $src, $deadline );
 		if ( ! $this->is_restorable_backup( $backup_raw ) ) {
 			$this->refuse_restore( $result, 'Backup is empty or invalid; not restoring.' );
 			return $result;
@@ -493,7 +508,7 @@ class Scanner {
 		};
 
 		// $create: restoring a deleted .htaccess from the validated backup is allowed.
-		if ( ! $this->updater->write_locked( $path, $backup_raw, $guard, true ) ) {
+		if ( ! $this->updater->write_locked( $path, $backup_raw, $guard, true, $deadline ) ) {
 			if ( $changed ) {
 				$this->refuse_restore( $result, 'File changed since it was checked; not restoring.' );
 			} else {
@@ -507,16 +522,7 @@ class Scanner {
 		$result['restored_backup'] = $backup_name;
 
 		// 3) Validate restored file.
-		$text = $this->read_file( $path );
-		$text = Text::normalize_lf( $text, true );
-		if ( '' === $text ) {
-			$result['full_file_issues'][] = 'Restored file is empty or unreadable.';
-		} elseif ( $this->validator->is_valid( $text, array() ) ) {
-			$result['full_file_valid'] = true;
-		} else {
-			$result['full_file_valid']  = false;
-			$result['full_file_issues'] = (array) $this->validator->get_errors();
-		}
+		$this->check_current_file( $path, $result );
 
 		// 4) Re-scan and remediate NFD if needed.
 		$scan               = (array) $this->scan( $context, $fragments );
@@ -524,9 +530,36 @@ class Scanner {
 
 		if ( ! empty( $scan['can_remediate'] ) ) {
 			$result['nfd_remediated'] = (bool) $this->remediate( $context, $fragments, $version );
+			if ( $result['nfd_remediated'] ) {
+				$this->check_current_file( $path, $result );
+			}
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Validate the file as it is now and put the outcome in the result's
+	 * full_file_valid and full_file_issues.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $path   .htaccess path.
+	 * @param array  $result Restore result, updated in place.
+	 * @return void
+	 */
+	protected function check_current_file( $path, array &$result ) {
+		$text = Text::normalize_lf( (string) $this->read_file( $path ), true );
+		if ( '' === $text ) {
+			$result['full_file_valid']  = false;
+			$result['full_file_issues'] = array( 'File is empty or unreadable.' );
+		} elseif ( $this->validator->is_valid( $text, array() ) ) {
+			$result['full_file_valid']  = true;
+			$result['full_file_issues'] = array();
+		} else {
+			$result['full_file_valid']  = false;
+			$result['full_file_issues'] = (array) $this->validator->get_errors();
+		}
 	}
 
 	/**

@@ -25,6 +25,13 @@ class Updater {
 	private const READ_ONLY_ERROR = '.htaccess is not writable (read-only?); left as it is.';
 
 	/**
+	 * Reason given when create_managed_block() finds a block already there.
+	 *
+	 * @var string
+	 */
+	private const BLOCK_EXISTS_ERROR = 'The file already has a managed block (another process may have added it since it was checked); left it as it is.';
+
+	/**
 	 * Marker label used to bracket our managed section.
 	 *
 	 * @var string
@@ -103,17 +110,42 @@ class Updater {
 	}
 
 	/**
+	 * Add the managed block only if the file has none.
+	 *
+	 * For a body composed on this request (no saved state): it may create a
+	 * missing block, but must not replace one, since no single request
+	 * registers every fragment. The check runs on the contents read under the
+	 * exclusive lock, so a block another process adds after the caller looked
+	 * is kept.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $body    Concatenated NFD fragments.
+	 * @param string $host    Host label for header.
+	 * @param string $version Module version string for header.
+	 * @return bool True when the block was added (or nothing needed to change), false otherwise.
+	 */
+	public function create_managed_block( $body, $host, $version ) {
+		$written = $this->apply_managed_block_unhooked( $body, $host, $version, array(), true );
+		if ( ! $written ) {
+			$this->report_refusal();
+		}
+		return $written;
+	}
+
+	/**
 	 * The body of apply_managed_block(), without the refusal action.
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param string $body          Concatenated NFD fragments.
-	 * @param string $host          Host label for header.
-	 * @param string $version       Module version string for header.
-	 * @param array  $legacy_labels Optional legacy labels to remove.
+	 * @param string $body            Concatenated NFD fragments.
+	 * @param string $host            Host label for header.
+	 * @param string $version         Module version string for header.
+	 * @param array  $legacy_labels   Optional legacy labels to remove.
+	 * @param bool   $only_if_missing Write only if the file has no managed block (see create_managed_block()).
 	 * @return bool
 	 */
-	protected function apply_managed_block_unhooked( $body, $host, $version, $legacy_labels = array() ) {
+	protected function apply_managed_block_unhooked( $body, $host, $version, $legacy_labels = array(), $only_if_missing = false ) {
 		$this->last_error = '';
 
 		$path = $this->get_htaccess_path();
@@ -144,7 +176,7 @@ class Updater {
 
 		// One lock budget for the whole call (preview read + exclusive lock),
 		// so a contended file costs at most $lock_timeout seconds in total.
-		$deadline = microtime( true ) + (float) $this->lock_timeout;
+		$deadline = $this->lock_deadline();
 
 		// Cheap pre-check without the exclusive lock: most calls (e.g. the
 		// admin_init reconcile) change nothing and should not lock the file.
@@ -162,6 +194,10 @@ class Updater {
 			// locked path would refuse too, so don't take the exclusive lock.
 			if ( ! $this->is_safe_base( $path, $preview ) ) {
 				$this->last_error = 'The current .htaccess fails validation; not building on it.';
+				return false;
+			}
+			if ( $only_if_missing && $this->has_managed_block( $preview ) ) {
+				$this->last_error = self::BLOCK_EXISTS_ERROR;
 				return false;
 			}
 			$planned = $this->plan_managed_block( $preview, $body, $host, $version, $legacy_labels, $patches );
@@ -212,6 +248,14 @@ class Updater {
 		if ( ! $this->is_safe_base( $path, $current_raw ) ) {
 			$this->release_lock( $fp );
 			$this->last_error = 'The current .htaccess fails validation; not building on it.';
+			return false;
+		}
+
+		// Checked again on the locked read: another process may have added a
+		// block since the unlocked check the caller made.
+		if ( $only_if_missing && $this->has_managed_block( $current_raw ) ) {
+			$this->release_lock( $fp );
+			$this->last_error = self::BLOCK_EXISTS_ERROR;
 			return false;
 		}
 
@@ -305,8 +349,10 @@ class Updater {
 			}
 		}
 
-		// Check if any legacy blocks exist that we plan to remove.
-		$migrator   = new Migrator();
+		// Check if any legacy blocks exist that we plan to remove. The migrator
+		// gets our resolved marker: this can run under the exclusive lock, where
+		// the marker filter must not run.
+		$migrator   = new Migrator( $this->marker );
 		$has_legacy = false;
 		if ( is_array( $legacy_labels ) && ! empty( $legacy_labels ) ) {
 			$probe      = $migrator->remove_legacy_blocks( $current_full, $legacy_labels );
@@ -829,6 +875,10 @@ class Updater {
 			$this->last_error = self::READ_ONLY_ERROR;
 			return false;
 		}
+		// One budget for both locks below, so the call waits at most $lock_timeout.
+		if ( null === $deadline ) {
+			$deadline = $this->lock_deadline();
+		}
 		// Serialize this module's own updates on a lock file nobody renames, so the
 		// backup and pending-write note stay consistent even if another writer
 		// replaces .htaccess (a new inode) between two of our updates.
@@ -856,7 +906,7 @@ class Updater {
 		$locked = $this->acquire_lock( $fp, LOCK_EX, $deadline );
 		if ( true !== $locked ) {
 			$this->last_error = ( null === $locked )
-				? 'The filesystem does not support file locking; not writing without a lock.'
+				? 'File locking is not available (the filesystem does not support it, or flock() is disabled); not writing without a lock.'
 				: 'Timed out waiting for the .htaccess lock (another process held it); will retry on the next run.';
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
@@ -903,7 +953,7 @@ class Updater {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $fp );
 			$this->last_error = ( null === $locked )
-				? 'The filesystem does not support file locking; not writing without a lock.'
+				? 'File locking is not available (the filesystem does not support it, or flock() is disabled); not writing without a lock.'
 				: 'Timed out waiting for another .htaccess update by this module; will retry on the next run.';
 			return false;
 		}
@@ -943,8 +993,12 @@ class Updater {
 	 * @return bool|null True when locked, false on timeout, null when the filesystem does not support locking.
 	 */
 	protected function acquire_lock( $fp, $operation, $deadline = null ) {
+		// Hosts can disable flock() (disable_functions); calling it would be a fatal error.
+		if ( ! function_exists( 'flock' ) ) {
+			return null;
+		}
 		if ( null === $deadline ) {
-			$deadline = microtime( true ) + (float) $this->lock_timeout;
+			$deadline = $this->lock_deadline();
 		}
 		do {
 			$would_block = 0;
@@ -958,6 +1012,19 @@ class Updater {
 		} while ( microtime( true ) < $deadline );
 
 		return false;
+	}
+
+	/**
+	 * A lock deadline $lock_timeout seconds from now.
+	 *
+	 * Pass it to several lock calls so they share one budget.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return float microtime() to give up at.
+	 */
+	public function lock_deadline() {
+		return microtime( true ) + (float) $this->lock_timeout;
 	}
 
 	/**
@@ -1009,6 +1076,19 @@ class Updater {
 			return false;
 		}
 		return $open['dev'] === $live['dev'] && $open['ino'] === $live['ino'];
+	}
+
+	/**
+	 * Read the whole file through a locked handle, only if it reads in full.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param resource $fp Locked handle.
+	 * @return string|false Contents, or false when the read failed or came back short.
+	 */
+	protected function read_back( $fp ) {
+		$buf = $this->read_handle( $fp );
+		return $this->is_complete_read( $fp, $buf ) ? $buf : false;
 	}
 
 	/**
@@ -1068,9 +1148,10 @@ class Updater {
 
 		$ok = $this->write_handle( $fp, $data, $previous );
 
-		// Trust only what reads back: success means the file now holds exactly
-		// $data, and a put-back counts only if the previous contents read back.
-		$now = $this->read_handle( $fp );
+		// Trust only what reads back in full: success means the file now holds
+		// exactly $data, and a put-back counts only if the previous contents
+		// read back. $now is false when the file could not be read in full.
+		$now = $this->read_back( $fp );
 		if ( ! $ok && (string) $data === $now ) {
 			// A flush reported an error, but the new contents read back in full.
 			$ok = true;
@@ -1080,12 +1161,13 @@ class Updater {
 				: 'Writing .htaccess failed and the previous contents could not be put back; .htaccess may be incomplete. Left the pending-write note in place. Restore .htaccess from .htaccess.nfd-backup.';
 		} elseif ( (string) $data !== $now ) {
 			$ok = false;
-			if ( $this->put_handle( $fp, (string) $previous ) && (string) $previous === $this->read_handle( $fp ) ) {
-				$now              = (string) $previous;
-				$this->last_error = 'Writing .htaccess reported success but the file did not read back as written; the previous contents were put back.';
-			} else {
-				$this->last_error = 'Writing .htaccess reported success but the file did not read back as written, and the previous contents could not be confirmed; left the pending-write note in place. Restore .htaccess from .htaccess.nfd-backup.';
-			}
+			// Read back after the put-back whether or not it reported success:
+			// a failed one can still have changed the file.
+			$this->put_handle( $fp, (string) $previous );
+			$now              = $this->read_back( $fp );
+			$this->last_error = ( (string) $previous === $now )
+				? 'Writing .htaccess reported success but the file did not read back as written; the previous contents were put back.'
+				: 'Writing .htaccess reported success but the file did not read back as written, and the previous contents could not be confirmed; left the pending-write note in place. Restore .htaccess from .htaccess.nfd-backup.';
 		}
 		if ( is_string( $now ) && (string) $data === $now ) {
 			$this->delete_quietly( $note );
@@ -1237,14 +1319,15 @@ class Updater {
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param string        $path   File path.
-	 * @param string        $data   New contents.
-	 * @param callable|null $guard  Optional fn( string $current ): bool. Return false to skip the write.
-	 * @param bool          $create Create the file if it is missing (restoring a deleted .htaccess).
+	 * @param string        $path     File path.
+	 * @param string        $data     New contents.
+	 * @param callable|null $guard    Optional fn( string $current ): bool. Return false to skip the write.
+	 * @param bool          $create   Create the file if it is missing (restoring a deleted .htaccess).
+	 * @param float|null    $deadline Optional microtime() by which the locks must be taken (see lock_deadline()).
 	 * @return bool True when written.
 	 */
-	public function write_locked( $path, $data, $guard = null, $create = false ) {
-		$written = $this->write_locked_unhooked( $path, $data, $guard, $create );
+	public function write_locked( $path, $data, $guard = null, $create = false, $deadline = null ) {
+		$written = $this->write_locked_unhooked( $path, $data, $guard, $create, $deadline );
 		if ( ! $written ) {
 			$this->report_refusal();
 		}
@@ -1257,13 +1340,14 @@ class Updater {
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param string        $path   File path.
-	 * @param string        $data   New contents.
-	 * @param callable|null $guard  Optional fn( string $current ): bool. Return false to skip the write.
-	 * @param bool          $create Create the file if it is missing.
+	 * @param string        $path     File path.
+	 * @param string        $data     New contents.
+	 * @param callable|null $guard    Optional fn( string $current ): bool. Return false to skip the write.
+	 * @param bool          $create   Create the file if it is missing.
+	 * @param float|null    $deadline Optional microtime() by which the locks must be taken.
 	 * @return bool True when written.
 	 */
-	protected function write_locked_unhooked( $path, $data, $guard = null, $create = false ) {
+	protected function write_locked_unhooked( $path, $data, $guard = null, $create = false, $deadline = null ) {
 		$this->last_error = '';
 
 		// Don't create a missing file unless the guard would accept a missing
@@ -1273,7 +1357,7 @@ class Updater {
 			return false;
 		}
 
-		$fp = $this->open_locked( $path, null, $create );
+		$fp = $this->open_locked( $path, $deadline, $create );
 		if ( false === $fp ) {
 			return false;
 		}
@@ -1421,12 +1505,13 @@ class Updater {
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param string $path File path.
+	 * @param string     $path     File path.
+	 * @param float|null $deadline Optional microtime() by which the lock must be taken (see lock_deadline()).
 	 * @return string
 	 */
-	public function read_complete_file( $path ) {
+	public function read_complete_file( $path, $deadline = null ) {
 		// Not read_file(): a subclass may override that with a plain read.
-		return $this->read_file_locked( $path );
+		return $this->read_file_locked( $path, $deadline );
 	}
 
 	/**
@@ -1629,6 +1714,18 @@ class Updater {
 		}
 
 		return hash( 'sha256', Text::canonicalize_managed_body_for_hash( $inside ) );
+	}
+
+	/**
+	 * Whether text holds a managed block (the same test get_current_body_hash() uses).
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $text File contents.
+	 * @return bool
+	 */
+	protected function has_managed_block( $text ) {
+		return '' !== Text::extract_from_markers_text( (string) $text, $this->marker );
 	}
 
 	/**

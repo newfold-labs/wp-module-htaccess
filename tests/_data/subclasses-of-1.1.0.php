@@ -1,6 +1,6 @@
 <?php
 /**
- * Declare subclasses of Updater and Scanner written against 1.1.0: every
+ * Declare subclasses of Updater, Scanner and Migrator written against 1.1.0: every
  * method they could override, with its 1.1.0 signature.
  *
  * PHP 8 stops with a fatal error when it declares a class whose override isn't
@@ -13,10 +13,11 @@
  * @package NewfoldLabs\WP\Module\Htaccess
  */
 
-// phpcs:disable Generic.Files.OneObjectStructurePerFile.MultipleFound, Squiz.Commenting.FunctionComment.Missing, Generic.CodeAnalysis.UselessOverridingMethod.Found -- fixture: two minimal subclasses.
+// phpcs:disable Generic.Files.OneObjectStructurePerFile.MultipleFound, Squiz.Commenting.FunctionComment.Missing, Generic.CodeAnalysis.UselessOverridingMethod.Found -- fixture: minimal subclasses.
 
 namespace NewfoldLabs\WP\Module\Htaccess\Tests;
 
+use NewfoldLabs\WP\Module\Htaccess\Migrator;
 use NewfoldLabs\WP\Module\Htaccess\Scanner;
 use NewfoldLabs\WP\Module\Htaccess\Updater;
 
@@ -183,10 +184,20 @@ class Scanner_From_1_1_0 extends Scanner {
 	}
 }
 
+/**
+ * A Migrator subclass written against 1.1.0.
+ */
+class Migrator_From_1_1_0 extends Migrator {
+
+	public function remove_legacy_blocks( $text, $legacy_labels ) {
+		return parent::remove_legacy_blocks( $text, $legacy_labels );
+	}
+}
+
 // Each method above must still exist on the parent, and not be private
 // (a subclass calling parent::method() would fail at run time).
 $missing = array();
-foreach ( array( Updater_From_1_1_0::class, Scanner_From_1_1_0::class ) as $class ) {
+foreach ( array( Updater_From_1_1_0::class, Scanner_From_1_1_0::class, Migrator_From_1_1_0::class ) as $class ) {
 	$parent = get_parent_class( $class );
 	foreach ( ( new \ReflectionClass( $class ) )->getMethods() as $method ) {
 		if ( $class !== $method->class ) {
