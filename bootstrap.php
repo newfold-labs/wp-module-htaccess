@@ -24,7 +24,7 @@ if ( function_exists( 'add_action' ) ) {
 						}
 
 						if ( ! defined( 'NFD_MODULE_HTACCESS_VERSION' ) ) {
-							define( 'NFD_MODULE_HTACCESS_VERSION', '1.1.0' );
+							define( 'NFD_MODULE_HTACCESS_VERSION', '1.2.0' );
 						}
 
 						// Supported off switch: leaves .htaccess exactly as it is.
