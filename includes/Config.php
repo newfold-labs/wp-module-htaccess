@@ -32,4 +32,25 @@ final class Config {
 
 		return $marker;
 	}
+
+	/**
+	 * Whether the manager should boot (the supported off switch).
+	 *
+	 * Off when NFD_HTACCESS_MANAGER_DISABLED is true (wp-config.php) or the
+	 * newfold/htaccess/filter/managerEnabled filter returns false (added by a
+	 * plugin, mu-plugin or theme: the loader boots modules on after_setup_theme).
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return bool
+	 */
+	public static function manager_enabled() {
+		if ( defined( 'NFD_HTACCESS_MANAGER_DISABLED' ) && NFD_HTACCESS_MANAGER_DISABLED ) {
+			return false;
+		}
+		if ( function_exists( 'apply_filters' ) ) {
+			return (bool) apply_filters( 'newfold/htaccess/filter/managerEnabled', true );
+		}
+		return true;
+	}
 }

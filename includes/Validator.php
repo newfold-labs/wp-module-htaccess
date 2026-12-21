@@ -44,6 +44,20 @@ class Validator {
 	protected $errors = array();
 
 	/**
+	 * Known block formats resolved by preload_known_block_formats(), or null.
+	 *
+	 * @var array<string, string>|null
+	 */
+	private $preloaded_formats = null;
+
+	/**
+	 * Marker label resolved by preload_filters(), or null.
+	 *
+	 * @var string|null
+	 */
+	private $preloaded_marker = null;
+
+	/**
 	 * Known third-party block formats, allowing a WP filter to add more.
 	 *
 	 * A filter returning an empty array turns the list off; a non-array
@@ -54,6 +68,10 @@ class Validator {
 	 * @return array<string, string> Opening comment text => END label.
 	 */
 	protected function known_block_formats() {
+		if ( null !== $this->preloaded_formats ) {
+			return $this->preloaded_formats;
+		}
+
 		$formats = self::KNOWN_BLOCK_FORMATS;
 
 		if ( function_exists( 'apply_filters' ) ) {
@@ -79,6 +97,31 @@ class Validator {
 		}
 
 		return $clean;
+	}
+
+	/**
+	 * Run the validator's filters (known block formats, marker label) once, up front.
+	 *
+	 * Later validations on this instance reuse the results, so a caller that
+	 * validates while holding a file lock doesn't run plugin filter code then.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return void
+	 */
+	public function preload_filters() {
+		$this->preloaded_formats = null;
+		$this->preloaded_formats = $this->known_block_formats();
+		$this->preloaded_marker  = Config::marker();
+	}
+
+	/**
+	 * Marker label: the preloaded one, or Config::marker().
+	 *
+	 * @return string
+	 */
+	private function marker() {
+		return null !== $this->preloaded_marker ? $this->preloaded_marker : Config::marker();
 	}
 
 	/**
@@ -358,7 +401,7 @@ class Validator {
 		&& method_exists( __NAMESPACE__ . '\Text', 'extract_from_markers_text' )
 		) {
 			// If we have a full file, this returns the text inside "# BEGIN <marker>" ... "# END <marker>"
-			$inside = Text::extract_from_markers_text( $text, Config::marker() );
+			$inside = Text::extract_from_markers_text( $text, $this->marker() );
 		}
 
 		if ( '' === $inside ) {

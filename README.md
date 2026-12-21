@@ -21,7 +21,7 @@ A module for managing `.htaccess` rules in WordPress through a unified fragment-
   - Perform loopback HTTP checks to detect fatal 500 errors caused by `.htaccess` corruption.
   - Verify and remediate only the Newfold‑managed blocks (NFD Htaccess section).
   - Restore from the latest backup if corruption is detected.
-- Ships with a **WP‑CLI command** (`wp nfd-htaccess …`) for operators and support to inspect, remediate, restore, or list backups.
+- Ships with a **WP‑CLI command** (`wp newfold htaccess …`) for operators and support to inspect, remediate, restore, or list backups.
 - Designed to coexist with WordPress Core’s own `# BEGIN WordPress` rules—this module manages **only the NFD blocks**.
 
 ## Features
@@ -42,7 +42,7 @@ A module for managing `.htaccess` rules in WordPress through a unified fragment-
   - `diagnose()`: validates the whole file and performs an HTTP HEAD request to detect 500s.  
   - `scan()`: inspects only the NFD block and verifies checksum.  
   - `remediate()`: re‑applies the canonical NFD block if drift is detected.  
-  - `restore_latest_backup_verified()`: restores the last `.bak`, validates, and re‑applies the NFD block.  
+  - `restore_latest_backup_verified()`: when the file fails validation and the site returns a 5xx, restores the validated backup and re‑applies the NFD block. `force_restore_latest_backup()` does the same without requiring the 5xx (CLI `--force`).  
   Can be run periodically via cron.
 
 - **Backups**  
@@ -50,13 +50,13 @@ A module for managing `.htaccess` rules in WordPress through a unified fragment-
 
 - **WP‑CLI Integration**  
   Subcommands include:  
-  - `wp nfd-htaccess status` – combined diagnose + scan summary  
-  - `wp nfd-htaccess diagnose` – whole‑file + HTTP reachability  
-  - `wp nfd-htaccess scan` – NFD block only  
-  - `wp nfd-htaccess apply` – apply current fragments immediately  
-  - `wp nfd-htaccess remediate` – scan + apply if drift detected  
-  - `wp nfd-htaccess restore` – restore from latest backup, validate, re‑heal NFD  
-  - `wp nfd-htaccess list-backups` – list all available backups
+  - `wp newfold htaccess status` – combined diagnose + scan summary  
+  - `wp newfold htaccess diagnose` – whole‑file + HTTP reachability  
+  - `wp newfold htaccess scan` – NFD block only  
+  - `wp newfold htaccess apply` – apply current fragments immediately  
+  - `wp newfold htaccess remediate` – scan + apply if drift detected  
+  - `wp newfold htaccess restore` – restore from latest backup, validate, re‑heal NFD (`--force` restores an invalid file even if the site isn't returning a 5xx)  
+  - `wp newfold htaccess list_backups` – show the rolling backup (`.htaccess.nfd-backup`)
 
 ## Critical Paths
 

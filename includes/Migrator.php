@@ -9,12 +9,33 @@ namespace NewfoldLabs\WP\Module\Htaccess;
 class Migrator {
 
 	/**
+	 * Managed marker to protect, or null for Config::marker().
+	 *
+	 * @var string|null
+	 */
+	private $managed_label;
+
+	/**
+	 * Migrator constructor.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string|null $managed_label Managed marker to protect. Pass it when
+	 *                                   holding the .htaccess lock, so the
+	 *                                   nfd_htaccess_marker_label filter doesn't run.
+	 */
+	public function __construct( $managed_label = null ) {
+		$this->managed_label = ( null !== $managed_label ) ? (string) $managed_label : null;
+	}
+
+	/**
 	 * Remove legacy blocks by labels. Returns transformed text and count removed.
 	 *
 	 * NOTE: We assume current NFD body does NOT include inner fragment wrappers,
 	 * so a global removal of legacy wrappers is safe.
 	 *
 	 * @since 1.0.0
+	 * @since 1.2.0 Protects the marker given to the constructor, if any.
 	 *
 	 * @param string   $text          Full .htaccess content (any line endings).
 	 * @param string[] $legacy_labels Labels to remove (e.g., "Newfold Skip 404 Handling for Static Files").
@@ -35,8 +56,8 @@ class Migrator {
 			);
 		}
 
-		// Protect the managed wrapper block (Config::marker())
-		$managed_label   = Config::marker(); // e.g., 'NFD Htaccess'
+		// Protect the managed wrapper block (e.g. 'NFD Htaccess').
+		$managed_label   = ( null !== $this->managed_label ) ? $this->managed_label : Config::marker();
 		$managed_pattern = '~^[ \t]*#\s*BEGIN\s+' . preg_quote( $managed_label, '~' ) . '\s*$'
 		. '(?s:.*?)'
 		. '^[ \t]*#\s*END\s+' . preg_quote( $managed_label, '~' ) . '\s*$~mu';

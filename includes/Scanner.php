@@ -73,6 +73,7 @@ class Scanner {
 	 *   @type string[] file_issues  Validator errors (empty if none).
 	 *   @type int      http_status  HTTP status code from HEAD to home (0 if request failed).
 	 *   @type bool     reachable    True if status is 200-399 (best-effort).
+	 *   @type string   file_sha256  SHA-256 of the contents that were checked ('' if unread).
 	 * }
 	 */
 	public function diagnose( $context ) {
@@ -81,16 +82,23 @@ class Scanner {
 			'file_issues' => array(),
 			'http_status' => 0,
 			'reachable'   => false,
+			'file_sha256' => '',
 		);
 
+		// The only early return: no path to check at all (the restore stops on
+		// this too, before its unchanged-file check).
 		$path = $this->get_htaccess_path();
 		if ( '' === $path ) {
 			$result['file_issues'][] = 'Could not resolve .htaccess path.';
 			return $result;
 		}
 
-		$text = $this->read_file( $path );
-		$text = Text::normalize_lf( $text, true );
+		// A missing or unreadable file reads as '' and is hashed like any other
+		// contents, so a restore can still confirm it is unchanged under the lock.
+		// The loopback probe below runs for it too.
+		$raw                   = (string) $this->read_file( $path );
+		$result['file_sha256'] = hash( 'sha256', $raw );
+		$text                  = Text::normalize_lf( $raw, true );
 		if ( '' === $text ) {
 			$result['file_issues'][] = 'File is empty or unreadable.';
 		} elseif ( $this->validator->is_valid( $text, array() ) ) {
@@ -301,24 +309,79 @@ class Scanner {
 		// null, so this must not be read before the guards above have run.
 		$host = ( $context instanceof Context ) ? $context->host() : '';
 
-		// Updater will embed header + checksum and no-op if identical.
+		// Updater will embed header + checksum and no-op if identical. A composed
+		// body goes through create_managed_block(), which checks again under the
+		// lock that the block is still missing: the check above is unlocked, and
+		// another process may add a block before the write.
+		if ( ! $expected['from_saved_state'] ) {
+			return (bool) $this->updater->create_managed_block( $expected_body, $host, $version );
+		}
 		return (bool) $this->updater->apply_managed_block( $expected_body, $host, $version );
+	}
+
+	/**
+	 * Why the last write through the Updater was refused ('' if it wasn't).
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return string
+	 */
+	public function get_last_write_error() {
+		return (string) $this->updater->get_last_error();
+	}
+
+	/**
+	 * Restore the latest .htaccess backup (ENTIRE FILE) with verification and NFD self-heal,
+	 * only if the file fails validation and the site returns a 5xx.
+	 *
+	 * See restore_from_backup() for the steps and the result.
+	 *
+	 * @since 1.0.0
+	 * @since 1.2.0 Also requires the 5xx; see force_restore_latest_backup() to waive it.
+	 *
+	 * @param Context    $context   Context snapshot.
+	 * @param Fragment[] $fragments Enabled NFD fragments used to recompose our block.
+	 * @param string     $version   Module version string for the NFD header.
+	 * @return array See restore_from_backup().
+	 */
+	public function restore_latest_backup_verified( $context, $fragments, $version ) {
+		return $this->restore_from_backup( $context, $fragments, $version, false );
+	}
+
+	/**
+	 * Operator override (CLI --force): restore a file that fails validation even if
+	 * the site isn't returning a 5xx. A valid file is never replaced, and backup
+	 * validation, the lock and the unchanged-file check still apply.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param Context    $context   Context snapshot.
+	 * @param Fragment[] $fragments Enabled NFD fragments used to recompose our block.
+	 * @param string     $version   Module version string for the NFD header.
+	 * @return array See restore_from_backup().
+	 */
+	public function force_restore_latest_backup( $context, $fragments, $version ) {
+		return $this->restore_from_backup( $context, $fragments, $version, true );
 	}
 
 	/**
 	 * Restore the latest .htaccess backup (ENTIRE FILE) with verification and NFD self-heal.
 	 *
 	 * Steps:
-	 *  - Pre-check: whole-file validation + loopback HTTP HEAD; only restore if broken.
+	 *  - Pre-check: whole-file validation + loopback HTTP HEAD; restore only if the file
+	 *    fails validation and the site returns a 5xx ($force waives the 5xx).
 	 *  - Restore latest backup over .htaccess.
 	 *  - Validate the restored full file.
 	 *  - Re-scan the NFD block and remediate it if needed.
 	 *
-	 * @since 1.0.0
+	 * @since 1.2.0
 	 *
 	 * @param Context    $context   Context snapshot.
 	 * @param Fragment[] $fragments Enabled NFD fragments used to recompose our block.
 	 * @param string     $version   Module version string for the NFD header.
+	 * @param bool       $force     Operator override (CLI --force): restore a file that fails
+	 *                              validation even if the site isn't returning a 5xx.
+	 *                              Backup validation, the lock and the unchanged-file check still apply.
 	 * @return array {
 	 *   @type bool     restored           True if a backup was restored.
 	 *   @type string   restored_backup    Filename of the backup restored (if any).
@@ -329,7 +392,7 @@ class Scanner {
 	 *   @type array    precheck           Diagnose() result prior to restore attempt.
 	 * }
 	 */
-	public function restore_latest_backup_verified( $context, $fragments, $version ) {
+	protected function restore_from_backup( $context, $fragments, $version, $force ) {
 		$result = array(
 			'restored'         => false,
 			'restored_backup'  => '',
@@ -344,12 +407,21 @@ class Scanner {
 		$pre                = (array) $this->diagnose( $context );
 		$result['precheck'] = $pre;
 
-		$needs_restore = ( empty( $pre['file_valid'] ) ) ||
-		( isset( $pre['http_status'] ) && $pre['http_status'] >= 500 && $pre['http_status'] < 600 );
+		// Restore only a file that fails validation AND makes the site return a 5xx:
+		// a validator false positive on a working site must not roll the file
+		// back to an old backup, and a 5xx with a valid file is not a file problem.
+		// A failed loopback (status 0: blocked request, SSL error, no home URL)
+		// says nothing about the file, so it never triggers a restore.
+		// An empty or missing file counts as failing: on cPanel hosts .htaccess
+		// can hold the PHP handler, so losing it can be what causes the 5xx, and
+		// restoring over an empty file loses nothing.
+		// $force only waives the 5xx requirement: a valid file is never replaced.
+		$bad_http      = isset( $pre['http_status'] ) && $pre['http_status'] >= 500 && $pre['http_status'] < 600;
+		$needs_restore = empty( $pre['file_valid'] ) && ( $force || $bad_http );
 
 		$path = $this->get_htaccess_path();
 		if ( '' === $path ) {
-			$result['full_file_issues'][] = 'Could not resolve .htaccess path.';
+			$this->refuse_restore( $result, 'Could not resolve .htaccess path.' );
 			return $result;
 		}
 
@@ -364,13 +436,30 @@ class Scanner {
 
 			$result['full_file_valid']  = (bool) $pre['file_valid'];
 			$result['full_file_issues'] = (array) ( $pre['file_issues'] ?? array() );
+
+			// The repair may have fixed the file (e.g. rebuilt the block in an
+			// emptied one): report the file as it is now. precheck keeps the
+			// original diagnosis.
+			if ( $result['nfd_remediated'] && empty( $pre['file_valid'] ) ) {
+				$this->check_current_file( $path, $result );
+			}
+			if ( empty( $result['full_file_valid'] ) ) {
+				// Make the skipped restore visible (CLI warnings, writeRefused for the daily scan).
+				$this->refuse_restore(
+					$result,
+					sprintf(
+						'File fails validation but the site returned HTTP %d, not a 5xx; left as is, not restored (use --force to restore anyway).',
+						(int) ( $pre['http_status'] ?? 0 )
+					)
+				);
+			}
 			return $result;
 		}
 
 		// 2) Resolve the single rolling backup.
 		$backs = (array) $this->list_backups();
 		if ( empty( $backs ) ) {
-			$result['full_file_issues'][] = 'No backup found.';
+			$this->refuse_restore( $result, 'No backup found.' );
 			return $result;
 		}
 
@@ -378,13 +467,54 @@ class Scanner {
 		$src         = dirname( $path ) . DIRECTORY_SEPARATOR . $backup_name;
 
 		if ( ! is_readable( $src ) ) {
-			$result['full_file_issues'][] = 'Backup is missing or unreadable.';
+			$this->refuse_restore( $result, 'Backup is missing or unreadable.' );
 			return $result;
 		}
 
-		// Restore using Scanner's own helper.
-		if ( ! $this->copy_overwrite( $src, $path ) ) {
-			$result['full_file_issues'][] = 'Backup restore failed.';
+		// Respect a read-only .htaccess set by the site owner (same rule as the Updater's writes).
+		if ( ! $this->updater->is_path_writable( $path ) ) {
+			$this->refuse_restore(
+				$result,
+				file_exists( $path ) ? '.htaccess is read-only; not restoring.' : 'Cannot create .htaccess (its folder is not writable); not restoring.'
+			);
+			return $result;
+		}
+
+		// Only restore a backup that is non-empty and passes validation, and
+		// restore exactly the contents that were validated (not a second read).
+		// The backup is read under a shared lock and must be read in full: a
+		// short read can end on a valid boundary and still pass validation.
+		// One lock budget for the backup read and the write's two locks.
+		$deadline   = $this->updater->lock_deadline();
+		$backup_raw = (string) $this->updater->read_complete_file( $src, $deadline );
+		if ( ! $this->is_restorable_backup( $backup_raw ) ) {
+			$this->refuse_restore( $result, 'Backup is empty or invalid; not restoring.' );
+			return $result;
+		}
+
+		// Write in place under an exclusive lock, like the Updater, and only if
+		// the file still holds exactly the contents diagnose() judged broken: that
+		// read is unlocked and may have caught another writer mid-write, and any
+		// later change (valid or not) is someone else's and must not be replaced
+		// by an old backup.
+		$checked_sha = (string) ( $pre['file_sha256'] ?? '' );
+		$changed     = false;
+		$guard       = static function ( $current ) use ( $checked_sha, &$changed ) {
+			if ( '' === $checked_sha || ! hash_equals( $checked_sha, hash( 'sha256', (string) $current ) ) ) {
+				$changed = true;
+				return false;
+			}
+			return true;
+		};
+
+		// $create: restoring a deleted .htaccess from the validated backup is allowed.
+		if ( ! $this->updater->write_locked( $path, $backup_raw, $guard, true, $deadline ) ) {
+			if ( $changed ) {
+				$this->refuse_restore( $result, 'File changed since it was checked; not restoring.' );
+			} else {
+				// write_locked() has already fired writeRefused with its reason.
+				$result['full_file_issues'][] = trim( 'Backup restore failed. ' . $this->updater->get_last_error() );
+			}
 			return $result;
 		}
 
@@ -392,16 +522,7 @@ class Scanner {
 		$result['restored_backup'] = $backup_name;
 
 		// 3) Validate restored file.
-		$text = $this->read_file( $path );
-		$text = Text::normalize_lf( $text, true );
-		if ( '' === $text ) {
-			$result['full_file_issues'][] = 'Restored file is empty or unreadable.';
-		} elseif ( $this->validator->is_valid( $text, array() ) ) {
-			$result['full_file_valid'] = true;
-		} else {
-			$result['full_file_valid']  = false;
-			$result['full_file_issues'] = (array) $this->validator->get_errors();
-		}
+		$this->check_current_file( $path, $result );
 
 		// 4) Re-scan and remediate NFD if needed.
 		$scan               = (array) $this->scan( $context, $fragments );
@@ -409,9 +530,107 @@ class Scanner {
 
 		if ( ! empty( $scan['can_remediate'] ) ) {
 			$result['nfd_remediated'] = (bool) $this->remediate( $context, $fragments, $version );
+			if ( $result['nfd_remediated'] ) {
+				$this->check_current_file( $path, $result );
+			}
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Validate the file as it is now and put the outcome in the result's
+	 * full_file_valid and full_file_issues.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $path   .htaccess path.
+	 * @param array  $result Restore result, updated in place.
+	 * @return void
+	 */
+	protected function check_current_file( $path, array &$result ) {
+		$text = Text::normalize_lf( (string) $this->read_file( $path ), true );
+		if ( '' === $text ) {
+			$result['full_file_valid']  = false;
+			$result['full_file_issues'] = array( 'File is empty or unreadable.' );
+		} elseif ( $this->validator->is_valid( $text, array() ) ) {
+			$result['full_file_valid']  = true;
+			$result['full_file_issues'] = array();
+		} else {
+			$result['full_file_valid']  = false;
+			$result['full_file_issues'] = (array) $this->validator->get_errors();
+		}
+	}
+
+	/**
+	 * Whether backup contents are fit to restore: the Updater's rule (not empty,
+	 * valid) and this Scanner's own validator, which may be stricter.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $text Backup contents.
+	 * @return bool
+	 */
+	protected function is_restorable_backup( $text ) {
+		return $this->updater->is_restorable_backup( $text )
+			&& $this->validator->is_valid( Text::normalize_lf( (string) $text, true ), array() );
+	}
+
+	/**
+	 * Record why a restore of an invalid file didn't happen, and fire
+	 * newfold/htaccess/action/writeRefused with the reason (as the Updater does
+	 * for refused writes), so a skipped daily restore is visible to monitoring.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param array  $result Restore result; the reason is added to full_file_issues.
+	 * @param string $reason Why the file was not restored.
+	 * @return void
+	 */
+	protected function refuse_restore( array &$result, $reason ) {
+		$result['full_file_issues'][] = $reason;
+		if ( function_exists( 'do_action' ) ) {
+			do_action( 'newfold/htaccess/action/writeRefused', $reason );
+		}
+	}
+
+	/**
+	 * Copy a file over another (overwrite).
+	 *
+	 * Unchanged from 1.1.0 and no longer used: restores write the validated
+	 * backup contents in place under the lock (Updater::write_locked()). This
+	 * is a plain, unlocked copy with no validation; kept for subclasses.
+	 *
+	 * @since 1.0.0
+	 * @deprecated 1.2.0 Use Updater::write_locked() for .htaccess.
+	 *
+	 * @param string $src Source path.
+	 * @param string $dst Destination path.
+	 * @return bool
+	 */
+	protected function copy_overwrite( $src, $dst ) {
+		// Prefer WP_Filesystem if available.
+		if ( function_exists( 'WP_Filesystem' ) ) {
+			global $wp_filesystem;
+
+			if ( ! $wp_filesystem ) {
+				require_once ABSPATH . 'wp-admin/includes/file.php';
+				WP_Filesystem();
+			}
+
+			if ( $wp_filesystem && is_object( $wp_filesystem ) ) {
+				$ok = $wp_filesystem->copy( $src, $dst, true, FS_CHMOD_FILE );
+				return (bool) $ok;
+			}
+		}
+
+		// Fallback to native copy + chmod.
+		$ok = copy( $src, $dst );
+		if ( $ok && function_exists( 'chmod' ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod
+			chmod( $dst, 0644 );
+		}
+		return (bool) $ok;
 	}
 
 	/**
@@ -688,40 +907,6 @@ class Scanner {
 		}
 
 		return (int) wp_remote_retrieve_response_code( $response );
-	}
-
-	/**
-	 * Copy a file over another (overwrite).
-	 *
-	 * @since 1.0.0
-	 *
-	 * @param string $src Source path.
-	 * @param string $dst Destination path.
-	 * @return bool
-	 */
-	protected function copy_overwrite( $src, $dst ) {
-		// Prefer WP_Filesystem if available.
-		if ( function_exists( 'WP_Filesystem' ) ) {
-			global $wp_filesystem;
-
-			if ( ! $wp_filesystem ) {
-				require_once ABSPATH . 'wp-admin/includes/file.php';
-				WP_Filesystem();
-			}
-
-			if ( $wp_filesystem && is_object( $wp_filesystem ) ) {
-				$ok = $wp_filesystem->copy( $src, $dst, true, FS_CHMOD_FILE );
-				return (bool) $ok;
-			}
-		}
-
-		// Fallback to native copy + chmod.
-		$ok = copy( $src, $dst );
-		if ( $ok && function_exists( 'chmod' ) ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod
-			chmod( $dst, 0644 );
-		}
-		return (bool) $ok;
 	}
 
 	/**

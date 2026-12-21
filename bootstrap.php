@@ -6,6 +6,7 @@
  */
 
 use NewfoldLabs\WP\ModuleLoader\Container;
+use NewfoldLabs\WP\Module\Htaccess\Config;
 use NewfoldLabs\WP\Module\Htaccess\Manager;
 use function NewfoldLabs\WP\ModuleLoader\register;
 
@@ -24,6 +25,11 @@ if ( function_exists( 'add_action' ) ) {
 
 						if ( ! defined( 'NFD_MODULE_HTACCESS_VERSION' ) ) {
 							define( 'NFD_MODULE_HTACCESS_VERSION', '1.1.0' );
+						}
+
+						// Supported off switch: leaves .htaccess exactly as it is.
+						if ( ! Config::manager_enabled() ) {
+							return;
 						}
 
 						$manager = new Manager( $container );
